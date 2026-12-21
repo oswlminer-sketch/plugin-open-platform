@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
 
 import {
   SCROLL_SPEED_PROFILE_VERSION,
@@ -159,6 +160,52 @@ test('indexes a reflowable EPUB and exposes its illustration as a logical page',
   assert.deepEqual((await readEpubImage(storage, file, index, 1)).bytes, imageBytes);
 });
 
+test('reads plaintext EPUB chapters when only embedded fonts are obfuscated', async () => {
+  for (const [id, algorithm] of [['a', 'http://ns.adobe.com/pdf/enc#RC'], ['b', 'http://www.idpf.org/2008/embedding']]) {
+    const { file, storage } = epubWithEncryption(id, encryptedEntry('OEBPS/fonts/demo%20font.ttf', algorithm));
+    const index = await indexPersistentEpub(storage, file);
+    const page = await readEpubWindow(storage, file, index, 0, 1024);
+    assert.equal(page.text.trim(), 'Readable chapter');
+  }
+});
+
+test('rejects mixed EPUB encryption, unknown algorithms and invalid font declarations', async () => {
+  const font = 'OEBPS/fonts/demo%20font.ttf';
+  const cases = [
+    encryptedEntry(font) + encryptedEntry('OEBPS/chapter.xhtml', 'urn:aes'),
+    encryptedEntry('OEBPS/chapter.xhtml'),
+    encryptedEntry(font, 'urn:unknown'),
+    encryptedEntry('OEBPS/fonts/missing.ttf'),
+    encryptedEntry(''),
+    '',
+  ];
+  for (const [id, entries] of cases.entries()) {
+    const { storage, file } = epubWithEncryption(String(id), entries);
+    await assert.rejects(indexPersistentEpub(storage, file), /Encrypted or DRM-protected EPUB/u);
+  }
+});
+
+function encryptedEntry(uri, algorithm = 'http://ns.adobe.com/pdf/enc#RC') {
+  return `<enc:EncryptedData><enc:EncryptionMethod Algorithm="${algorithm}"/>
+    <enc:CipherData><enc:CipherReference URI="${uri}"/></enc:CipherData></enc:EncryptedData>`;
+}
+
+function epubWithEncryption(id, entries) {
+  const encode = (text) => new TextEncoder().encode(text);
+  const bytes = createStoredZip(new Map([
+    ['mimetype', encode('application/epub+zip')],
+    ['META-INF/container.xml', encode('<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>')],
+    ['META-INF/encryption.xml', encode(`<encryption xmlns:enc="http://www.w3.org/2001/04/xmlenc#">${entries}</encryption>`)],
+    ['OEBPS/content.opf', encode(`<package><manifest>
+      <item id="chapter" href="chapter.xhtml" media-type="application/xhtml+xml"/>
+      <item id="font" href="fonts/demo%20font.ttf" media-type="application/x-font-truetype"/>
+      </manifest><spine><itemref idref="chapter"/></spine></package>`)],
+    ['OEBPS/chapter.xhtml', encode('<html><body><p>Readable chapter</p></body></html>')],
+    ['OEBPS/fonts/demo font.ttf', Uint8Array.of(255, 254)],
+  ]));
+  return { file: { fileId: id.repeat(32), size: bytes.length }, storage: memoryFileStorage(bytes) };
+}
+
 test('packs EPUB illustration pixels into the glasses GRAY_4 format', () => {
   const packed = rgbaToGray4(new Uint8ClampedArray([
     0, 0, 0, 255,
@@ -281,7 +328,7 @@ test('indexes a very long source line with bounded streaming carry-over', async 
     size: source.length,
   });
   assert.equal(index.textBytes, source.length);
-  assert.deepEqual(index.chapters, [{ title: 'Full Text', sourceOffset: 0, byteOffset: 0 }]);
+  assert.deepEqual(index.chapters, [{ title: 'Full Text', generatedTitle: true, sourceOffset: 0, byteOffset: 0 }]);
 });
 
 test('restores metadata by stable fileId and deletes file state together', async () => {
@@ -319,7 +366,7 @@ test('restores metadata by stable fileId and deletes file state together', async
   const [initial] = await firstRun.listBooks();
   assert.equal(initial.fileId, fileId);
   assert.equal(initial.sourceBytes, 32 * 1024 * 1024);
-  assert.equal(initial.readingMode, 'scroll');
+  assert.equal(initial.readingMode, 'page');
   assert.equal(initial.pageIntervalSeconds, 10);
   const chapters = Array.from({ length: 1200 }, (_, index) => ({
     title: `Chapter ${index} ${'title'.repeat(8)}`,
@@ -395,13 +442,85 @@ test('deletes one bookmark and persists the remaining reading metadata', async (
   await assert.rejects(() => reader.deleteBookmark(updated, -1), /bookmark offset/u);
 });
 
+test('progress and narrated pages update the chapter on its first visible screen without moving bookmarks', async () => {
+  const js = await readFile(new URL('../../examples/novel-reader/plugin.js', import.meta.url), 'utf8');
+  const sent = [], headers = [];
+  const context = {
+    current: { textBytes: 400 }, currentSession: 7, currentOffset: 0, visibleEnd: undefined,
+    currentChapters: [0, 100, 200].map(byteOffset => ({ byteOffset, title: String(byteOffset) })),
+    chapterIndexAt, encodeChapter, glassesChapterTitle: '', chapterSync: Promise.resolve(), READER_CHANNEL: 20050,
+    gm: { plugin: { async sendMessage(channel, data) {
+      assert.equal(channel, 20050);
+      sent.push(new TextDecoder().decode(data.subarray(6)));
+    } } },
+    renderReader() { headers.push(context.chapterTitleAt(context.chapterDisplayOffset())); },
+    scheduleSave() {}, setStatus(message) { assert.fail(message); },
+  };
+  runInNewContext(js.slice(js.indexOf('function applyReaderPosition('), js.indexOf('function clearImageWaiter(')) +
+    js.slice(js.indexOf('function chapterLabel('), js.indexOf('function bookmarkLabel(')), context);
+  const progress = decodeReaderEvent(Uint8Array.of(1, 2, 0, 0, 0, 7, 0, 0, 0, 42, 1, 0, 0, 0, 0, 100));
+  assert.equal(progress.endOffset, 100);
+  await context.applyReaderPosition(progress.offset, progress.endOffset, progress.playing);
+  await context.applyReaderPosition(42, 101, true);
+  assert.equal(context.currentOffset, 42);
+  await context.applyReaderPosition(101, 200, false);
+  await context.applyReaderPosition(200, 260, false);
+  await context.applyReaderPosition(42, 100, false);
+  await context.applyReaderPosition(101, undefined, false);
+  assert.deepEqual(headers, ['0', '100', '100', '200', '0', '100']);
+  assert.deepEqual(sent, ['0', '100', '200', '0', '100']);
+  await Promise.all([context.applyReaderPosition(200, 260, false), context.applyReaderPosition(42, 100, false)]);
+  assert.equal(sent.at(-1), '0');
+  assert.deepEqual([...encodeControl(7, readerControl.progressRange, 1)], [1, 3, 0, 0, 0, 7, 13, 0, 1]);
+});
+
+test('contents follows the reading position and shows one bookmark per marked chapter', async () => {
+  const js = await readFile(new URL('../../examples/novel-reader/plugin.js', import.meta.url), 'utf8');
+  const list = { children: [], replaceChildren() { this.children = []; }, append(row) { this.children.push(row); } };
+  let centered, jumped;
+  const context = {
+    chapterIndexAt, currentChapters: [0, 100, 200].map(byteOffset => ({ byteOffset, title: String(byteOffset) })),
+    currentOffset: 100, visibleEnd: undefined, narrationBusy: false, current: { bookmarks: [{ offset: 99 }, { offset: 100 }, { offset: 199 }] },
+    dialogList: list, dialogTitle: {}, dialog: { showModal() { this.open = true; }, close() { this.open = false; } },
+    openOnGlasses(offset) { jumped = offset; }, t: value => value,
+    element: () => ({ cloneNode: () => 'bookmark' }),
+    document: { createElement: () => ({
+      icons: [], append(icon) { this.icons.push(icon); }, addEventListener(type, fn) { this[type] = fn; },
+      setAttribute(key, value) { this[key] = value; }, removeAttribute(key) { delete this[key]; },
+      scrollIntoView() { centered = this; },
+    }) },
+  };
+  runInNewContext(js.slice(js.indexOf('function chapterLabel('), js.indexOf('importButton.addEventListener(')), context);
+  context.showList('directory');
+  const active = () => list.children.filter(row => row['aria-current'] === 'location').map(row => row.textContent);
+  assert.deepEqual(active(), ['100']);
+  assert.equal(centered, list.children[1]);
+  assert.deepEqual(list.children.map(row => row.icons.length), [1, 1, 0]);
+  assert.equal(list.children[1]['aria-label'], '100 · Bookmarked');
+  context.narrationBusy = true;
+  context.narrationOffset = 200;
+  context.updateDirectoryPosition();
+  assert.deepEqual(active(), ['200']);
+  context.narrationBusy = false;
+  context.currentOffset = 0;
+  context.current.bookmarks = [{ offset: 220 }];
+  list.scrollTop = 60;
+  context.refreshBookmarks();
+  assert.equal(list.scrollTop, 60);
+  assert.deepEqual(active(), ['0']);
+  assert.deepEqual(list.children.map(row => row.icons.length), [0, 0, 1]);
+  list.children[2].click();
+  assert.equal(jumped, 200);
+  assert.equal(context.dialog.open, false);
+});
+
 test('bookmark dialog exposes a persisted per-bookmark delete action', async () => {
   const [plugin, css] = await Promise.all([
     readFile(new URL('../../examples/novel-reader/plugin.js', import.meta.url), 'utf8'),
     readFile(new URL('../../examples/novel-reader/style.css', import.meta.url), 'utf8'),
   ]);
   assert.match(plugin, /database\.deleteBookmark\(book, bookmark\.offset\)/u);
-  assert.match(plugin, /deleteButton\.textContent = 'Delete'/u);
+  assert.match(plugin, /deleteButton\.textContent = t\('Delete'\)/u);
   assert.match(plugin, /renderDialogList\('bookmark'\)/u);
   assert.match(css, /\.bookmark-row\s*\{/u);
   assert.match(css, /\.bookmark-delete\s*\{/u);
