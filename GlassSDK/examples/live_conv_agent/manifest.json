@@ -1,0 +1,11 @@
+{
+  "id": "com.memomind.agent.live-conv",
+  "name": "Live Conversation Agent",
+  "version": 1,
+  "abi_version": 256,
+  "provides": {
+    "protocols": [
+      { "id": "gm.live-conv-agent", "version": "1.0" }
+    ]
+  }
+}

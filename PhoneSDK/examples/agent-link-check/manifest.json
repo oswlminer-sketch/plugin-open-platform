@@ -1,0 +1,41 @@
+{
+  "id": "com.memomind.demo.agent-link-check",
+  "name": "Agent Link Check",
+  "version": "0.1.0",
+  "entry": "index.html",
+  "bridgeVersion": "2.0",
+  "permissions": [
+    {
+      "name": "device.events",
+      "required": true,
+      "scope": {
+        "types": ["connection"]
+      }
+    },
+    {
+      "name": "device.info",
+      "required": false
+    },
+    {
+      "name": "device.messaging",
+      "required": true,
+      "scope": {
+        "channels": [19531, 19532]
+      }
+    },
+    {
+      "name": "network",
+      "required": false
+    }
+  ],
+  "deviceRequirements": {
+    "preferredPluginId": "com.memomind.demo.agent-link-check",
+    "requiredPluginId": "com.memomind.demo.agent-link-check",
+    "minPluginVersion": "1",
+    "protocols": [
+      { "id": "gm.agent-link-check", "minVersion": "1.0" }
+    ]
+  },
+  "schemaVersion": 2,
+  "permissionPolicyVersion": 1
+}

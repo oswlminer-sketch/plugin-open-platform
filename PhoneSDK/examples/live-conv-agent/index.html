@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Live Conversation Agent</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>Live Conversation Agent</h1>
+        <span id="stream-badge" class="badge">STANDBY</span>
+      </header>
+
+      <div id="notice" class="notice">Initializing MemoMind Bridge…</div>
+
+      <section class="card">
+        <h2>1. PC Agent Connection &amp; Languages</h2>
+        <label>
+          <small>PC Agent WebSocket URL (LAN or wss://)</small>
+          <input id="ws-url" type="text" value="ws://192.168.1.138:8765" />
+        </label>
+        <div class="row">
+          <label>
+            <small>Your Language (Top HUD)</small>
+            <input id="your-lang" type="text" value="English" />
+          </label>
+          <label>
+            <small>Speaker Language (Auto or Fixed)</small>
+            <input id="speaker-lang" type="text" value="Auto-Detect" />
+          </label>
+        </div>
+        <div class="row">
+          <button id="btn-ws" class="primary">Connect PC Agent</button>
+          <button id="btn-mic" disabled>Start Glasses Mic (40ms Opus)</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>2. Live HUD Mirror &amp; Temple Controls</h2>
+        <div class="preview-pane">
+          <div class="zone-label">Top Zone · Fast Translation</div>
+          <div id="mirror-top" class="top-text">Waiting for speech…</div>
+          <div class="zone-label">Bottom Zone · Researched Answer (Speaker Language)</div>
+          <div id="mirror-status" class="status-text">AGENT: Idle</div>
+          <div id="mirror-bottom" class="bottom-text">Researched reply will appear here.</div>
+        </div>
+        <div class="row">
+          <button id="btn-pin" disabled>Pin / Unpin Answer</button>
+          <button id="btn-clear" disabled>Clear HUD</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>3. Instant Utterance Simulator (Studio / No-Mic Test)</h2>
+        <label>
+          <small>Send a foreign-language question through the real PC Agent pipeline</small>
+          <select id="sim-preset">
+            <option value="500台を注文した場合、最短の納期と単価はどうなりますか？">
+              Japanese: Lead time &amp; unit pricing for 500 units? (Local Docs RAG)
+            </option>
+            <option value="¿Cuál es la duración de la batería de las gafas MemoMind One y qué resolución tiene la pantalla?">
+              Spanish: MemoMind One battery life &amp; HUD resolution? (Local Docs RAG)
+            </option>
+            <option value="Quelles sont les dernières nouvelles sur les taux directeurs de la Banque du Canada ?">
+              French: Latest Bank of Canada rate news? (Live Web Search + RAG)
+            </option>
+          </select>
+        </label>
+        <input
+          id="sim-custom"
+          type="text"
+          placeholder="Or type any foreign-language sentence/question here…"
+        />
+        <button id="btn-sim-send" disabled>Simulate Live Conversation Utterance</button>
+      </section>
+
+      <section class="card">
+        <h2>4. Telemetry</h2>
+        <div class="grid">
+          <div class="stat">
+            <span>Glasses Link</span>
+            <strong id="stat-glasses">Checking…</strong>
+          </div>
+          <div class="stat">
+            <span>PC Agent WS</span>
+            <strong id="stat-ws">Disconnected</strong>
+          </div>
+          <div class="stat">
+            <span>Opus Stream (40ms)</span>
+            <strong id="stat-audio">0 chunks (0 ms q)</strong>
+          </div>
+          <div class="stat">
+            <span>HUD State</span>
+            <strong id="stat-hud">LIVE | Card 0/0</strong>
+          </div>
+        </div>
+        <div id="log" class="log"></div>
+      </section>
+    </main>
+    <script type="module" src="./plugin.js"></script>
+  </body>
+</html>

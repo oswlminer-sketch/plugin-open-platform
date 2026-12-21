@@ -1,0 +1,11 @@
+{
+  "id": "com.memomind.demo.agent-link-check",
+  "name": "Agent Link Check",
+  "version": 1,
+  "abi_version": 256,
+  "provides": {
+    "protocols": [
+      { "id": "gm.agent-link-check", "version": "1.0" }
+    ]
+  }
+}

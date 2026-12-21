@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Agent Link Check</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>Agent Link Check</h1>
+        <p>Phone ↔ Glasses BT RTT, Dual-Zone HUD &amp; PC Agent WS Relay Test</p>
+      </header>
+
+      <div id="notice" class="notice">Initializing MemoMind Bridge…</div>
+
+      <section class="card">
+        <h2>1. Glasses Bluetooth Link</h2>
+        <div class="grid">
+          <div class="metric">
+            <span>Host Runtime</span>
+            <strong id="runtime-mode">—</strong>
+          </div>
+          <div class="metric">
+            <span>Glasses Link</span>
+            <strong id="device-status">Checking…</strong>
+          </div>
+          <div class="metric">
+            <span>Last BT RTT</span>
+            <strong id="last-rtt">— ms</strong>
+          </div>
+          <div class="metric">
+            <span>Avg / Min / Max RTT</span>
+            <strong id="rtt-stats">—</strong>
+          </div>
+          <div class="metric">
+            <span>Answer Zone Lock</span>
+            <strong id="pin-state">LIVE</strong>
+          </div>
+          <div class="metric">
+            <span>Glasses Telemetry</span>
+            <strong id="glasses-meta">RX:0 | BTN:0</strong>
+          </div>
+        </div>
+        <div class="row">
+          <button id="btn-ping" class="primary" disabled>Ping Glasses (1x)</button>
+          <button id="btn-burst" disabled>10x Burst Benchmark</button>
+          <button id="btn-pin" disabled>Toggle Pin Lock</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>2. Dual-Zone HUD Layout Test</h2>
+        <label>
+          <small>Top Zone (Fast Live Translation Stream — Your Language)</small>
+          <input
+            id="top-input"
+            type="text"
+            value="EN: What is your earliest delivery date for 500 units?"
+          />
+        </label>
+        <button id="btn-send-top" disabled>Push to Top Translation Zone</button>
+
+        <label>
+          <small>Bottom Zone (Researched Answer — Original Language)</small>
+          <textarea id="bottom-input">500台でしたら来週水曜日（12月23日）に出荷可能です。 [Gloss: 500 units can ship next Wed Dec 23]</textarea>
+        </label>
+        <button id="btn-send-bottom" class="primary" disabled>Push to Bottom Answer Zone</button>
+      </section>
+
+      <section class="card">
+        <h2>3. Optional PC Agent WebSocket Test</h2>
+        <input id="ws-url" type="text" value="ws://192.168.1.100:8765" />
+        <div class="row">
+          <button id="btn-ws-connect">Connect PC WS</button>
+          <button id="btn-ws-ping" disabled>Ping PC → Phone → Glasses</button>
+        </div>
+        <small id="ws-status">PC WebSocket: Disconnected</small>
+      </section>
+
+      <section class="card">
+        <h2>Live Packet Log</h2>
+        <div id="log-box" class="log-box"></div>
+      </section>
+    </main>
+    <script type="module" src="./plugin.js"></script>
+  </body>
+</html>
