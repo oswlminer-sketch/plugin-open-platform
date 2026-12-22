@@ -61,6 +61,7 @@ from gm_wire import (
     build_translation_stop,
     build_translation_update,
 )
+from gemini_live import GeminiLiveAudioSession
 from knowledge import LocalKnowledgeBase, live_web_search
 from ogg_opus import wrap_opus_frames_to_ogg
 from providers import (
@@ -806,47 +807,38 @@ async def heartbeat_keepalive_loop(transport: BaseGMTransport, interval: float =
 
 
 # ---------------------------------------------------------------------------
-# Local API Key Setup Helper (Runs locally on Windows PowerShell, saves to .env)
+# Local GEMINI_API_KEY Setup Helper (Runs locally on Windows PowerShell)
 # ---------------------------------------------------------------------------
 
 def ensure_local_api_key_interactive(mode: str, mic_pref: str) -> None:
-    """Check if an STT/translation API key exists locally; prompt once in local PowerShell if missing."""
+    """Check if GEMINI_API_KEY exists locally; prompt once in local PowerShell if missing."""
     if mode == "demo" or mic_pref == "none" or has_live_audio_provider():
         return
     if not sys.stdin or not sys.stdin.isatty():
         return
 
     print("\n" + "!" * 68)
-    print(" [API Key Needed for Live French Video Speech-to-Text]")
-    print("   No GEMINI_API_KEY, OPENAI_API_KEY, or DEEPGRAM_API_KEY found yet.")
-    print(f"   Paste a key below to save locally to {ENV_PATH} (gitignored),")
-    print("   or press Enter to skip live audio STT and test via typed console:")
+    print(" [GEMINI_API_KEY Needed for Live Audio Transcription & Translation]")
+    print("   No GEMINI_API_KEY found in environment or local pc_agent/.env.")
+    print(f"   Paste your Google AI Studio GEMINI_API_KEY below to save locally")
+    print(f"   to {ENV_PATH} (gitignored), or press Enter for offline text demo:")
     print("!" * 68)
     try:
-        raw = getpass.getpass("  Paste API Key (AIza... / sk-... / Deepgram, hidden) > ").strip()
+        raw = getpass.getpass("  Paste GEMINI_API_KEY (AIza..., hidden) > ").strip()
     except Exception:
-        raw = input("  Paste API Key (AIza... / sk-... / Deepgram) > ").strip()
+        raw = input("  Paste GEMINI_API_KEY (AIza...) > ").strip()
 
     if not raw:
-        print("  [Note] Continuing without cloud STT key (console text presets 1/2/3/f still work).")
+        print("  [Note] Continuing without GEMINI_API_KEY (console text presets 1/2/3/f still work).")
         return
 
-    if "=" in raw:
-        k, v = raw.split("=", 1)
-        env_var, key_val = k.strip(), v.strip().strip('"').strip("'")
-    elif raw.startswith("AIza"):
-        env_var, key_val = "GEMINI_API_KEY", raw
-    elif raw.startswith("sk-"):
-        env_var, key_val = "OPENAI_API_KEY", raw
-    else:
-        env_var, key_val = "DEEPGRAM_API_KEY", raw
-
-    save_key_to_local_dotenv(env_var, key_val)
-    print(f"  [OK] Saved {env_var} locally to {ENV_PATH}!")
+    key_val = raw.split("=", 1)[1].strip().strip('"').strip("'") if "=" in raw else raw
+    save_key_to_local_dotenv("GEMINI_API_KEY", key_val)
+    print(f"  [OK] Saved GEMINI_API_KEY locally to {ENV_PATH}!")
 
 
 # ---------------------------------------------------------------------------
-# Dual Audio Capture: Glasses SPP 0x2024 Opus + Windows 16kHz PCM Mic Fallback
+# Dual Audio Capture: Gemini Live WebSocket (16kHz PCM) + Glasses 0x2024 Opus
 # ---------------------------------------------------------------------------
 
 async def probe_recording_rfcomm_channel(
@@ -905,9 +897,10 @@ async def run_windows_pcm_mic_loop(
     your_lang: str,
     speaker_lang: str,
     provider_mode: str,
+    live_engine: str,
     state: dict,
 ) -> None:
-    """Capture live 16 kHz mono PCM from Windows microphone (works over BOTH BLE-GATT and Classic SPP!)."""
+    """Stream 16 kHz mono PCM from Windows mic into Gemini Live API WebSocket (with Flash-Lite fallback)."""
     mics = list_windows_mics()
     chosen_id = pick_preferred_pc_mic(mics, avoid_bluetooth_hfp=True) if device_id < 0 else device_id
     chosen_name = next((m.name for m in mics if m.device_id == chosen_id), f"Device {chosen_id}")
@@ -931,16 +924,81 @@ async def run_windows_pcm_mic_loop(
     )
     print(f"  [PC Mic] LIVE ({mode_banner})! Play your {speaker_lang} video near the mic now...")
 
-    pre_roll: collections.deque[bytes] = collections.deque(maxlen=2)  # 200ms pre-speech buffer
+    async def _on_live_ws_subtitle(t1: Track1Result, is_final: bool, t0: float) -> None:
+        await run_dual_track_to_hud(
+            t1,
+            t0,
+            hud,
+            kb,
+            your_lang=your_lang,
+            mode=provider_mode,
+            state=state,
+            is_final=is_final,
+        )
+
+    # Attempt persistent Gemini Live API WebSocket streaming first (`gemini-4-live-translate` / `gemini-transcribe-live-1`)
+    ws_session: GeminiLiveAudioSession | None = None
+    ws_task: asyncio.Task | None = None
+    ws_strategies: list[str] = []
+    if provider_mode != "demo" and has_live_audio_provider() and live_engine != "flash-lite":
+        if live_engine == "live-translate":
+            ws_strategies = ["translate"]
+        elif live_engine == "transcribe-live":
+            ws_strategies = ["transcribe"]
+        else:
+            # 'auto': try dedicated gemini-4-live-translate first, then sub-420ms gemini-transcribe-live-1
+            ws_strategies = ["translate", "transcribe"]
+
+    def _start_next_ws_strategy() -> None:
+        nonlocal ws_session, ws_task
+        if not ws_strategies:
+            ws_session = None
+            ws_task = None
+            return
+        strat = ws_strategies.pop(0)
+        ws_session = GeminiLiveAudioSession(
+            strategy=strat,
+            speaker_lang=state.get("speaker_lang", speaker_lang),
+            your_lang=your_lang,
+            on_subtitle=_on_live_ws_subtitle,
+            state=state,
+        )
+        ws_task = asyncio.create_task(ws_session.run())
+
+    _start_next_ws_strategy()
+
+    pre_roll: collections.deque[bytes] = collections.deque(maxlen=2)
     active_chunks: list[bytes] = []
     silence_chunks = 0
     noise_floor = 110.0
     sem = asyncio.Semaphore(2)
     warned_no_key = False
+    vu_tick = 0
 
     try:
         async for pcm_chunk in stream.chunks():
             rms = pcm16_rms(pcm_chunk)
+            vu_tick += 1
+
+            # Check if an active Gemini Live WebSocket session is running or needs strategy fallback
+            if ws_task is not None:
+                if ws_task.done():
+                    ok = False
+                    try:
+                        ok = bool(ws_task.result())
+                    except Exception:
+                        ok = False
+                    if not ok:
+                        _start_next_ws_strategy()
+                        if ws_task is None:
+                            print("  [Gemini] Using gemini-3.5-flash-lite rolling audio/wav chunks.")
+                if ws_session is not None and ws_task is not None and not ws_task.done():
+                    ws_session.feed_pcm16_16khz(pcm_chunk)
+                    if vu_tick % 6 == 0 and rms >= 160:
+                        print(f"\r  [Gemini Live Mic {rms_level_bar(rms)}] streaming 16kHz PCM...", end="", flush=True)
+                    continue
+
+            # Fallback / 'flash-lite' path: rolling 1.0-2.4s WAV chunks -> gemini-3.5-flash-lite
             threshold = max(165.0, min(650.0, noise_floor * 2.15))
             is_speech = rms >= threshold
 
@@ -959,12 +1017,10 @@ async def run_windows_pcm_mic_loop(
                 active_chunks.append(pcm_chunk)
                 silence_chunks += 1
 
-            # Cut chunk at: >=1.0s speech + 300ms breath pause, OR 2.4s continuous video speech!
             max_chunks = 24 if state.get("translate_only") else 32
             if (len(active_chunks) >= 11 and silence_chunks >= 3) or len(active_chunks) >= max_chunks:
                 raw_pcm = b"".join(active_chunks)
                 dur_s = len(raw_pcm) / 32000.0
-                # Retain last 100ms as pre-roll if cut mid-stream so word boundaries stay intact
                 pre_roll.clear()
                 if silence_chunks == 0 and active_chunks:
                     pre_roll.append(active_chunks[-1])
@@ -975,8 +1031,8 @@ async def run_windows_pcm_mic_loop(
                     if not warned_no_key:
                         warned_no_key = True
                         print(
-                            f"\n  [!] Heard {dur_s:.1f}s audio [{rms_level_bar(rms)}], but no API key is set!"
-                            f"\n      Set GEMINI_API_KEY / OPENAI_API_KEY / DEEPGRAM_API_KEY in {ENV_PATH} and restart."
+                            f"\n  [!] Heard {dur_s:.1f}s audio [{rms_level_bar(rms)}], but GEMINI_API_KEY is not set!"
+                            f"\n      Save GEMINI_API_KEY in {ENV_PATH} and restart."
                         )
                     continue
 
@@ -986,7 +1042,7 @@ async def run_windows_pcm_mic_loop(
                 state["next_audio_seq"] = seq_id + 1
                 wav_bytes = pcm16_to_wav_bytes(raw_pcm, sample_rate=16000)
                 bar = rms_level_bar(rms)
-                print(f"\r  [Audio {bar}] {dur_s:.1f}s {speaker_lang} -> translating...", end="", flush=True)
+                print(f"\r  [Audio {bar}] {dur_s:.1f}s {speaker_lang} -> Gemini Flash-Lite...", end="", flush=True)
 
                 asyncio.create_task(
                     handle_audio_utterance_to_hud(
@@ -1005,6 +1061,10 @@ async def run_windows_pcm_mic_loop(
     except asyncio.CancelledError:
         pass
     finally:
+        if ws_session is not None:
+            ws_session.close()
+        if ws_task is not None:
+            ws_task.cancel()
         stream.close()
 
 
@@ -1022,12 +1082,26 @@ async def start_and_run_audio_capture(
     your_lang: str,
     speaker_lang: str,
     provider_mode: str,
+    live_engine: str,
     state: dict,
 ) -> None:
     if mic_pref == "none":
         return
 
-    if mic_pref in ("auto", "glasses") and isinstance(cmd_transport, SPPGMTransport) and mac:
+    # Gemini Live API (`gemini-4-live-translate` / `gemini-transcribe-live-1`) streams raw 16kHz PCM
+    # over a persistent WebSocket for lowest latency; prefer Windows 16kHz PCM when live_engine != 'flash-lite'.
+    prefer_pcm_for_live_ws = (
+        platform.system() == "Windows"
+        and mic_pref == "auto"
+        and live_engine != "flash-lite"
+    )
+
+    if (
+        not prefer_pcm_for_live_ws
+        and mic_pref in ("auto", "glasses")
+        and isinstance(cmd_transport, SPPGMTransport)
+        and mac
+    ):
         rec_ch = explicit_rec_channel or await probe_recording_rfcomm_channel(
             mac, sdp_map=sdp_map, exclude_channel=used_cmd_ch, cmd_transport=cmd_transport
         )
@@ -1051,7 +1125,7 @@ async def start_and_run_audio_capture(
 
     if platform.system() == "Windows":
         if mic_pref == "auto":
-            print("\n  [Mic] Using Windows PC 16kHz Microphone for live audio capture (type 'mic' to change)...")
+            print("\n  [Mic] Streaming Windows 16kHz Microphone -> Gemini Live API (type 'mic' to switch)...")
         await run_windows_pcm_mic_loop(
             mic_device_id,
             hud,
@@ -1059,6 +1133,7 @@ async def start_and_run_audio_capture(
             your_lang=your_lang,
             speaker_lang=speaker_lang,
             provider_mode=provider_mode,
+            live_engine=live_engine,
             state=state,
         )
     else:
@@ -1110,11 +1185,14 @@ async def run_spp_opus_mic_loop(
             print("  [Glasses Mic] No 52 13 compact reply within 800ms; using 49B legacy frame layout.")
 
         await loop.sock_sendall(rec_sock, REC_START_DEFAULT)
-        print(f"  [Glasses Mic] LIVE! Play your {speaker_lang} video (use PC/phone speakers, not glasses audio!).")
+        print(
+            f"  [Glasses Mic] LIVE (Opus -> gemini-3.5-flash-lite)! "
+            f"Tip: type 'mic' -> PC mic to use WebSocket gemini-4-live-translate."
+        )
 
         active_frames: list[bytes] = []
         quiet_frames = 0
-        window_frames = 115 if state.get("translate_only") else 145  # ~2.3s rolling chunks for live video
+        window_frames = 115 if state.get("translate_only") else 145
 
         while True:
             chunk = await loop.sock_recv(rec_sock, 2048)
@@ -1124,7 +1202,6 @@ async def run_spp_opus_mic_loop(
             if not frames:
                 continue
 
-            # Detect zero-padded DTX silence if firmware emits it; otherwise roll clean ~2.3s windows
             non_dtx = any(len(f.rstrip(b"\x00")) >= 18 for f in frames)
             if non_dtx:
                 active_frames.extend(frames)
@@ -1142,8 +1219,8 @@ async def run_spp_opus_mic_loop(
                     if not warned_no_key:
                         warned_no_key = True
                         print(
-                            f"\n  [!] Receiving glasses Opus mic audio, but no API key is set!"
-                            f"\n      Save GEMINI_API_KEY / OPENAI_API_KEY / DEEPGRAM_API_KEY in {ENV_PATH} and restart."
+                            f"\n  [!] Receiving glasses Opus mic audio, but GEMINI_API_KEY is not set!"
+                            f"\n      Save GEMINI_API_KEY in {ENV_PATH} and restart."
                         )
                     continue
 
@@ -1199,8 +1276,8 @@ async def run_dual_track_to_hud(
     mode: str,
     state: dict,
     seq_id: int | None = None,
+    is_final: bool = True,
 ) -> None:
-    # Drop stale out-of-order HTTP responses so subtitles always move forward
     if seq_id is not None:
         if seq_id < state.get("latest_applied_seq", 0):
             return
@@ -1209,20 +1286,24 @@ async def run_dual_track_to_hud(
     t1_ms = int((time.perf_counter() - t0) * 1000)
     translate_only = bool(state.get("translate_only", False))
 
-    # Update rolling context for smooth sentence continuation across 2.3s video chunks
-    state["prev_context"] = track1.translated_text
+    if is_final:
+        state["prev_context"] = track1.translated_text
 
     if translate_only:
         prev_en = state.get("prev_en_subtitle", "")
         curr_en = track1.translated_text
         curr_src = track1.source_text
-        state["prev_en_subtitle"] = curr_en
+        if is_final:
+            state["prev_en_subtitle"] = curr_en
         state["last_top"] = curr_en
         state["last_bottom"] = curr_src
 
-        print(f"\n  [{track1.source_lang}->{your_lang} · {t1_ms}ms] {curr_en}")
-        if curr_src and not curr_src.startswith("["):
-            print(f"     ({track1.source_lang}: {curr_src})")
+        if is_final:
+            print(f"\n  [{track1.source_lang}->{your_lang} · {t1_ms}ms] {curr_en}")
+            if curr_src and not curr_src.startswith("["):
+                print(f"     ({track1.source_lang}: {curr_src})")
+        else:
+            print(f"\r  [Live {track1.source_lang}->{your_lang}] {curr_en[:72]}", end="", flush=True)
 
         tp_lines = (
             [f"   {prev_en}", f">> {curr_en}", f"({track1.source_lang}: {curr_src[:80]})"]
@@ -1232,7 +1313,7 @@ async def run_dual_track_to_hud(
         await hud.update_dual_zone(
             curr_en,
             curr_src,
-            is_final=True,
+            is_final=is_final,
             notif_header=f"{track1.source_lang} → {your_lang} Live",
             extra_lines=tp_lines,
         )
@@ -1240,6 +1321,10 @@ async def run_dual_track_to_hud(
 
     top_line = f"[{track1.source_lang}->{your_lang}] {track1.translated_text}"
     state["last_top"] = top_line
+    if not is_final:
+        await hud.update_dual_zone(top_line, state.get("last_bottom", "Listening..."), is_final=False)
+        return
+
     print(f"\n  [Track 1 · {t1_ms}ms] {top_line}")
 
     current_bottom = state.get("last_bottom", "Listening...")
@@ -1253,14 +1338,10 @@ async def run_dual_track_to_hud(
         return
 
     local_hits = kb.search(f"{track1.search_query} {track1.source_text}", top_k=3)
-    web_hits = []
-    if len(local_hits) < 2 or local_hits[0].score < 3.0:
-        web_hits = await asyncio.to_thread(live_web_search, track1.search_query, 2, 1.5)
-
     answer = await asyncio.to_thread(
         synthesize_track2_answer,
         track1,
-        (local_hits + web_hits)[:4],
+        local_hits,
         your_lang=your_lang,
         mode=mode,
     )
@@ -1349,14 +1430,14 @@ async def interactive_console_loop(
     cur_mode_label = (
         "LIVE SUBTITLES ONLY (Fast Video Translation)"
         if state.get("translate_only")
-        else "TRANSLATION + RESEARCH AGENT"
+        else "TRANSLATION + GEMINI 4 HYDROGEN RESEARCH"
     )
     print("\n" + "-" * 68)
     print(f" INTERACTIVE GLASSES CONSOLE | Mode: {cur_mode_label}")
     print(f" Language: {state.get('speaker_lang', speaker_lang)} -> {your_lang}")
     print("   f   -> Test instant French -> English video subtitle card")
     print("   t   -> Toggle [LIVE TRANSLATE ONLY] <-> [TRANSLATE + RESEARCH AGENT]")
-    print("   mic -> Switch microphone (Glasses SPP Mic <-> Windows PC Microphone)")
+    print("   mic -> Switch microphone (Windows PC Mic [Gemini Live WS] <-> Glasses Opus Mic)")
     print("   m   -> Retry / switch HUD mode (translation -> teleprompter -> notification)")
     print("   r   -> Re-display current subtitle/card on lenses")
     print("   p   -> Toggle PIN / UNPIN on the Bottom Answer line")
@@ -1382,16 +1463,16 @@ async def interactive_console_loop(
             label = (
                 "LIVE SUBTITLES ONLY (Fast Video Translation)"
                 if state["translate_only"]
-                else "TRANSLATION + RESEARCH AGENT (Answers in Original Language)"
+                else "TRANSLATION + GEMINI 4 HYDROGEN RESEARCH (Answers in Original Language)"
             )
             print(f"  [Mode] Switched to: {label}")
             continue
         if low == "mic" and callable(restart_mic_cb):
             mics = list_windows_mics()
             print("  Available Audio Inputs:")
-            print("    g -> Glasses built-in Opus SPP Microphone (0x2024)")
             for m in mics:
-                print(f"    {m.device_id} -> Windows Mic: {m.name}")
+                print(f"    {m.device_id} -> Windows 16kHz PCM Mic (Gemini Live WebSocket): {m.name}")
+            print("    g -> Glasses built-in Opus SPP Microphone (0x2024 -> Gemini 3.5 Flash-Lite)")
             sel = (await asyncio.to_thread(input, "  Select input [0 / g]: ")).strip().lower()
             if sel == "g":
                 await restart_mic_cb("glasses", -1)
@@ -1459,27 +1540,40 @@ async def interactive_console_loop(
 
 
 async def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Direct Windows PC <-> MemoMind Glasses Bluetooth Agent")
+    parser = argparse.ArgumentParser(
+        description="Direct Windows PC <-> MemoMind Glasses Live Translator & Agent (Pure Gemini Stack)"
+    )
     parser.add_argument("--address", help="Bluetooth MAC address (AA:BB:CC:DD:EE:FF), auto-detected if omitted")
     parser.add_argument("--cmd-channel", type=int, help="Explicit RFCOMM channel for GM commands")
     parser.add_argument("--rec-channel", type=int, help="Explicit RFCOMM channel for Opus mic recording")
     parser.add_argument("--hud", choices=("translation", "teleprompter", "notification"), default="translation")
     parser.add_argument("--your-lang", default="English")
     parser.add_argument("--speaker-lang", default="French")
-    parser.add_argument("--french", action="store_true", help="Pin speaker language to French (fr)")
+    parser.add_argument("--french", action="store_true", help="Pin speaker language to French (fr-FR)")
     parser.add_argument(
         "--translate-only",
         action="store_true",
-        help="Fast live video subtitle mode (French -> English translation first, no Track 2 web research)",
+        help="Fast live video subtitle mode (French -> English translation first, no Track 2 research)",
+    )
+    parser.add_argument(
+        "--live-engine",
+        choices=("auto", "live-translate", "transcribe-live", "flash-lite"),
+        default="auto",
+        help=(
+            "Gemini live audio engine: "
+            "'live-translate' (gemini-4-live-translate WS), "
+            "'transcribe-live' (gemini-transcribe-live-1 WS + gemini-3.5-flash-lite), "
+            "'flash-lite' (gemini-3.5-flash-lite chunked audio), or 'auto'"
+        ),
     )
     parser.add_argument(
         "--mic",
-        choices=("auto", "glasses", "pc", "none"),
+        choices=("auto", "pc", "glasses", "none"),
         default="auto",
-        help="Audio capture source: 'auto' (Glasses SPP 0x2024 with Windows PC mic fallback), 'pc', 'glasses', or 'none'",
+        help="Audio input: 'pc' (Windows 16kHz PCM -> Gemini Live WS), 'glasses' (0x2024 Opus), or 'auto'",
     )
     parser.add_argument("--mic-device", type=int, default=-1, help="Explicit Windows waveIn microphone index")
-    parser.add_argument("--mode", choices=("auto", "demo", "gemini", "openai", "deepgram"), default="auto")
+    parser.add_argument("--mode", choices=("gemini", "demo"), default="gemini")
     parser.add_argument("--no-mic", action="store_true", help="Alias for --mic none")
     parser.add_argument("--list-devices", action="store_true", help="List paired Bluetooth & Mic devices and exit")
     args = parser.parse_args(argv)
@@ -1505,12 +1599,13 @@ async def main(argv: list[str] | None = None) -> int:
     providers = detect_available_providers()
 
     print("=" * 68)
-    print(" MemoMind Direct PC <-> Glasses Live Translator & Agent")
+    print(" MemoMind Direct PC <-> Glasses Live Translator (Google Gemini)")
     print(
         f" Pair: {args.speaker_lang} -> {args.your_lang} | "
-        f"Mode: {'LIVE SUBTITLES ONLY' if args.translate_only else 'TRANSLATE + RESEARCH'}"
+        f"Mode: {'LIVE SUBTITLES ONLY' if args.translate_only else 'TRANSLATE + RESEARCH'} | "
+        f"Engine: {args.live_engine}"
     )
-    print(f" Knowledge Base: {len(kb.chunks)} chunks | AI Providers: {', '.join(providers)}")
+    print(f" Gemini Models:  {', '.join(providers)}")
     print(" [Audio Tip] If playing a French video on THIS PC, set Windows Speaker Output")
     print("             to your PC Speakers (not the glasses) so the mic hears it clearly!")
     print("=" * 68)
@@ -1601,7 +1696,7 @@ async def main(argv: list[str] | None = None) -> int:
         "prev_en_subtitle": "",
         "next_audio_seq": 1,
         "latest_applied_seq": 0,
-        "last_top": f"Ready — {args.speaker_lang} -> {args.your_lang} Live Subtitles",
+        "last_top": f"Ready — {args.speaker_lang} -> {args.your_lang} (Gemini Live)",
         "last_bottom": "En attente de la vidéo en français... (Play French video now!)",
     }
     await hud.update_dual_zone(
@@ -1637,6 +1732,7 @@ async def main(argv: list[str] | None = None) -> int:
                 your_lang=args.your_lang,
                 speaker_lang=args.speaker_lang,
                 provider_mode=args.mode,
+                live_engine=args.live_engine,
                 state=state,
             )
         )

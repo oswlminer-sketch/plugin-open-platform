@@ -1,11 +1,12 @@
-"""Pluggable Track 1 (Fast STT + Translation) and Track 2 (Research + Original-Lang Reply) providers.
+"""Pure-Gemini Speech, Live Translation, and Grounded Research Providers for MemoMind Glasses.
 
-Uses pure Python stdlib HTTPS requests so zero compiled C wheels are required on Windows Python 3.14.
-Supports both Glasses 0x2024 Opus (`audio/ogg`) and Windows 16 kHz PCM (`audio/wav`) with:
-  - GEMINI_API_KEY   (Gemini 2.5 Flash native audio + thinkingBudget=0 for sub-second subtitles)
-  - OPENAI_API_KEY   (Single-hop /v1/audio/translations to English or gpt-4o-mini-transcribe + gpt-4o-mini)
-  - DEEPGRAM_API_KEY (Deepgram Nova-3 language-pinned STT paired with Gemini or OpenAI translation)
-  - Local pc_agent/.env auto-loading (gitignored) so keys stay strictly on your local PC.
+Exclusively uses Google Gemini models (`GEMINI_API_KEY`):
+  - Live Streaming Translation (WebSocket): `gemini-4-live-translate` (see gemini_live.py)
+  - Live Streaming Transcription (WebSocket): `gemini-transcribe-live-1` + `gemini-3.5-flash-lite`
+  - Fast Multimodal / Opus Ogg & Text Translation (REST): `gemini-3.5-flash-lite`
+    (automatic fallback chain: `gemini-3.5-flash-lite` -> `gemini-3.8-flash` -> `gemini-3.1-flash-lite`)
+  - Track 2 Grounded Research + Original-Language Reply: `gemini-4-hydrogen`
+    (with native Gemini Grounding with Google Search + local knowledge base RAG)
 """
 
 from __future__ import annotations
@@ -17,7 +18,6 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
-import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -25,34 +25,55 @@ from knowledge import RetrievedSnippet
 
 ENV_PATH = Path(__file__).resolve().parent / ".env"
 
-LANG_TO_ISO = {
-    "french": "fr",
-    "fr": "fr",
-    "français": "fr",
-    "francais": "fr",
-    "fr-fr": "fr",
-    "fr-ca": "fr",
-    "english": "en",
-    "en": "en",
-    "spanish": "es",
-    "es": "es",
-    "japanese": "ja",
-    "ja": "ja",
-    "german": "de",
-    "de": "de",
-    "italian": "it",
-    "it": "it",
-    "portuguese": "pt",
-    "pt": "pt",
-    "chinese": "zh",
-    "zh": "zh",
-    "korean": "ko",
-    "ko": "ko",
+# Recommended Dec 2026 Gemini model hierarchy
+GEMINI_FAST_AUDIO_MODELS = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash",
+)
+
+GEMINI_RESEARCH_MODELS = (
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash",
+)
+
+GEMINI_LIVE_TRANSLATE_MODEL = "gemini-4-live-translate"
+GEMINI_LIVE_TRANSCRIBE_MODEL = "gemini-transcribe-live-1"
+
+LANG_TO_BCP47 = {
+    "french": "fr-FR",
+    "fr": "fr-FR",
+    "français": "fr-FR",
+    "francais": "fr-FR",
+    "fr-fr": "fr-FR",
+    "fr-ca": "fr-CA",
+    "english": "en-US",
+    "en": "en-US",
+    "en-us": "en-US",
+    "spanish": "es-ES",
+    "es": "es-ES",
+    "japanese": "ja-JP",
+    "ja": "ja-JP",
+    "german": "de-DE",
+    "de": "de-DE",
+    "italian": "it-IT",
+    "it": "it-IT",
+    "portuguese": "pt-BR",
+    "pt": "pt-BR",
+    "chinese": "zh-CN",
+    "zh": "zh-CN",
+    "korean": "ko-KR",
+    "ko": "ko-KR",
 }
+
+LANG_TO_SHORT = {k: v.split("-")[0] for k, v in LANG_TO_BCP47.items()}
 
 
 def load_local_dotenv(dotenv_path: Path = ENV_PATH) -> None:
-    """Load key=value pairs from local gitignored pc_agent/.env into os.environ if not already set."""
+    """Load GEMINI_API_KEY from local gitignored pc_agent/.env into os.environ if not set."""
     if not dotenv_path.is_file():
         return
     try:
@@ -70,7 +91,7 @@ def load_local_dotenv(dotenv_path: Path = ENV_PATH) -> None:
 
 
 def save_key_to_local_dotenv(env_var: str, api_key: str, dotenv_path: Path = ENV_PATH) -> None:
-    """Persist an API key locally in gitignored pc_agent/.env on the user's PC."""
+    """Persist GEMINI_API_KEY locally in gitignored pc_agent/.env on the user's PC."""
     os.environ[env_var] = api_key
     existing: dict[str, str] = {}
     if dotenv_path.is_file():
@@ -89,11 +110,37 @@ def save_key_to_local_dotenv(env_var: str, api_key: str, dotenv_path: Path = ENV
 load_local_dotenv()
 
 
-def speaker_lang_iso(speaker_lang: str) -> str | None:
-    norm = (speaker_lang or "").strip().lower()
+def get_gemini_api_key() -> str:
+    load_local_dotenv()
+    return (os.environ.get("GEMINI_API_KEY") or "").strip()
+
+
+def has_live_audio_provider() -> bool:
+    return bool(get_gemini_api_key())
+
+
+def detect_available_providers() -> list[str]:
+    if get_gemini_api_key():
+        return [
+            f"gemini-live ({GEMINI_LIVE_TRANSLATE_MODEL})",
+            f"gemini-fast ({GEMINI_FAST_AUDIO_MODELS[0]})",
+            f"gemini-research ({GEMINI_RESEARCH_MODELS[0]})",
+        ]
+    return ["demo (set GEMINI_API_KEY for live Gemini models)"]
+
+
+def lang_to_bcp47(lang_name: str) -> str | None:
+    norm = (lang_name or "").strip().lower()
     if not norm or "auto" in norm:
         return None
-    return LANG_TO_ISO.get(norm)
+    return LANG_TO_BCP47.get(norm)
+
+
+def lang_to_short_code(lang_name: str, default: str = "en") -> str:
+    norm = (lang_name or "").strip().lower()
+    if not norm or "auto" in norm:
+        return default
+    return LANG_TO_SHORT.get(norm, norm[:2])
 
 
 @dataclass(frozen=True)
@@ -113,34 +160,35 @@ class Track2Answer:
     sources_used: list[str]
 
 
-def has_live_audio_provider() -> bool:
-    load_local_dotenv()
-    return bool(
-        os.environ.get("GEMINI_API_KEY")
-        or os.environ.get("OPENAI_API_KEY")
-        or os.environ.get("DEEPGRAM_API_KEY")
-    )
+_HALLUCINATION_PHRASES = frozenset(
+    {
+        "sous-titres réalisés para la communauté d'amara.org",
+        "sous-titres réalisés par la communauté d'amara.org",
+        "sous-titrage société radio-canada",
+        "sous-titrage st' 501",
+        "merci d'avoir regardé cette vidéo",
+        "merci d'avoir regardé",
+        "abonnez-vous",
+        "subtitles by the amara.org community",
+        "thank you for watching",
+        "thanks for watching",
+    }
+)
 
 
-def detect_available_providers() -> list[str]:
-    load_local_dotenv()
-    found: list[str] = []
-    if os.environ.get("DEEPGRAM_API_KEY"):
-        found.append("deepgram")
-    if os.environ.get("GEMINI_API_KEY"):
-        found.append("gemini")
-    if os.environ.get("OPENAI_API_KEY"):
-        found.append("openai")
-    found.append("demo")
-    return found
+def is_silence_hallucination(text: str) -> bool:
+    t = text.strip().lower().rstrip(".!?,")
+    if not t or len(t) <= 1:
+        return True
+    return any(h in t for h in _HALLUCINATION_PHRASES)
 
 
-def _post_json(url: str, payload: dict, headers: dict[str, str], timeout: float = 8.0) -> dict:
+def _post_json(url: str, payload: dict, timeout: float = 8.0) -> dict:
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
         data=body,
-        headers={"Content-Type": "application/json", **headers},
+        headers={"Content-Type": "application/json"},
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -158,233 +206,145 @@ def _extract_json_object(raw_text: str) -> dict:
     return json.loads(cleaned)
 
 
-# Common Whisper/LLM silence hallucinations to filter out on quiet video pauses
-_HALLUCINATION_PHRASES = frozenset(
-    {
-        "sous-titres réalisés para la communauté d'amara.org",
-        "sous-titres réalisés par la communauté d'amara.org",
-        "sous-titrage société radio-canada",
-        "sous-titrage st' 501",
-        "merci d'avoir regardé cette vidéo",
-        "merci d'avoir regardé",
-        "abonnez-vous",
-        "subtitles by the amara.org community",
-        "thank you for watching",
-        "thanks for watching",
-    }
-)
+# Remember first working model per tuple so fallback discovery only happens once per session
+_WORKING_MODEL_CACHE: dict[tuple[str, ...], str] = {}
 
 
-def _is_silence_hallucination(text: str) -> bool:
-    t = text.strip().lower().rstrip(".!?,")
-    if not t or len(t) <= 1:
-        return True
-    return any(h in t for h in _HALLUCINATION_PHRASES)
-
-
-# ---------------------------------------------------------------------------
-# Cloud Audio STT + Fast Translation (Track 1)
-# ---------------------------------------------------------------------------
-
-def _deepgram_stt_audio(
-    audio_bytes: bytes,
-    api_key: str,
-    *,
-    mime_type: str = "audio/ogg",
-    iso_lang: str | None = None,
-) -> tuple[str, str]:
-    lang_param = f"language={iso_lang}" if iso_lang else "detect_language=true"
-    url = f"https://api.deepgram.com/v1/listen?model=nova-3&smart_format=true&{lang_param}"
-    req = urllib.request.Request(
-        url,
-        data=audio_bytes,
-        headers={
-            "Authorization": f"Token {api_key}",
-            "Content-Type": mime_type,
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=5.0) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    channel = (data.get("results", {}).get("channels") or [{}])[0]
-    alt = (channel.get("alternatives") or [{}])[0]
-    transcript = str(alt.get("transcript") or "").strip()
-    detected = (iso_lang or str(channel.get("detected_language") or "auto")).upper()
-    return transcript, detected
-
-
-def _openai_multipart_audio(
-    endpoint_url: str,
-    audio_bytes: bytes,
-    api_key: str,
-    *,
-    model: str,
-    mime_type: str = "audio/ogg",
-    iso_lang: str | None = None,
-    prompt_hint: str = "",
-) -> str:
-    ext = "wav" if "wav" in mime_type else "ogg"
-    boundary = f"----MemoMindBoundary{uuid.uuid4().hex}"
-    fields: list[bytes] = []
-
-    def _add_field(name: str, val: str) -> None:
-        fields.append(
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
-            f"{val}\r\n".encode("utf-8")
-        )
-
-    _add_field("model", model)
-    if iso_lang and endpoint_url.endswith("/transcriptions"):
-        _add_field("language", iso_lang)
-    if prompt_hint:
-        _add_field("prompt", prompt_hint[-220:])
-
-    file_hdr = (
-        f"--{boundary}\r\n"
-        f'Content-Disposition: form-data; name="file"; filename="speech.{ext}"\r\n'
-        f"Content-Type: {mime_type}\r\n\r\n"
-    ).encode("utf-8")
-
-    body = b"".join(fields) + file_hdr + audio_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
-    req = urllib.request.Request(
-        endpoint_url,
-        data=body,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": f"multipart/form-data; boundary={boundary}",
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=6.5) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    return str(data.get("text") or "").strip()
-
-
-def _llm_json(
+def _gemini_generate_json(
     prompt: str,
     *,
-    mode: str,
+    model_candidates: tuple[str, ...] = GEMINI_FAST_AUDIO_MODELS,
     audio_bytes: bytes | None = None,
     audio_mime: str = "audio/ogg",
-) -> dict:
-    gemini_key = os.environ.get("GEMINI_API_KEY")
-    openai_key = os.environ.get("OPENAI_API_KEY")
+    use_google_search: bool = False,
+    timeout: float = 7.5,
+) -> tuple[dict, bool]:
+    """Call Gemini generateContent with automatic model-tier fallback and zero thinking delay."""
+    api_key = get_gemini_api_key()
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY is not set")
 
-    if (mode in ("auto", "gemini", "deepgram")) and gemini_key:
+    cached = _WORKING_MODEL_CACHE.get(model_candidates)
+    ordered = (cached, *[m for m in model_candidates if m != cached]) if cached else model_candidates
+
+    parts: list[dict] = []
+    if audio_bytes is not None:
+        parts.append(
+            {
+                "inline_data": {
+                    "mime_type": audio_mime,
+                    "data": base64.b64encode(audio_bytes).decode("ascii"),
+                }
+            }
+        )
+    parts.append({"text": prompt})
+
+    last_err: Exception | None = None
+    for model_id in ordered:
         url = (
             "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"gemini-2.5-flash:generateContent?key={urllib.parse.quote(gemini_key)}"
+            f"{model_id}:generateContent?key={urllib.parse.quote(api_key)}"
         )
-        parts: list[dict] = []
-        if audio_bytes is not None:
-            parts.append(
-                {
-                    "inline_data": {
-                        "mime_type": audio_mime,
-                        "data": base64.b64encode(audio_bytes).decode("ascii"),
-                    }
-                }
-            )
-        parts.append({"text": prompt})
-        resp = _post_json(
-            url,
-            {
-                "contents": [{"parts": parts}],
-                "generationConfig": {
-                    "temperature": 0.1,
-                    "responseMimeType": "application/json",
-                    # Disable reasoning latency so live subtitles return in ~450-750ms!
-                    "thinkingConfig": {"thinkingBudget": 0},
-                },
-            },
-            headers={},
-            timeout=7.5,
-        )
-        cand = (resp.get("candidates") or [{}])[0]
-        text = ((cand.get("content", {}).get("parts") or [{}])[0]).get("text", "{}")
-        return _extract_json_object(text)
+        gen_cfg: dict = {
+            "temperature": 0.1,
+            "thinkingConfig": {"thinkingBudget": 0},
+        }
+        # Note: some Gemini endpoints disallow responseMimeType=application/json simultaneously with google_search tool
+        if not use_google_search:
+            gen_cfg["responseMimeType"] = "application/json"
 
-    if (mode in ("auto", "openai", "deepgram")) and openai_key:
-        resp = _post_json(
-            "https://api.openai.com/v1/chat/completions",
-            {
-                "model": "gpt-4o-mini",
-                "temperature": 0.1,
-                "max_tokens": 220,
-                "response_format": {"type": "json_object"},
-                "messages": [
-                    {"role": "system", "content": "Return compact valid JSON only."},
-                    {"role": "user", "content": prompt},
-                ],
-            },
-            headers={"Authorization": f"Bearer {openai_key}"},
-            timeout=7.0,
-        )
-        text = resp["choices"][0]["message"]["content"]
-        return _extract_json_object(text)
+        payload: dict = {
+            "contents": [{"parts": parts}],
+            "generationConfig": gen_cfg,
+        }
+        if use_google_search:
+            payload["tools"] = [{"google_search": {}}]
 
-    raise RuntimeError("No cloud LLM key configured (GEMINI_API_KEY or OPENAI_API_KEY)")
+        try:
+            resp = _post_json(url, payload, timeout=timeout)
+            cand = (resp.get("candidates") or [{}])[0]
+            resp_parts = cand.get("content", {}).get("parts") or [{}]
+            text_chunks = [str(p.get("text") or "") for p in resp_parts if p.get("text")]
+            joined_text = "\n".join(text_chunks) or "{}"
+            grounded = bool(cand.get("groundingMetadata"))
+            parsed = _extract_json_object(joined_text)
+            _WORKING_MODEL_CACHE[model_candidates] = model_id
+            return parsed, grounded
+        except urllib.error.HTTPError as http_exc:
+            # Retry without thinkingConfig if a model rejects thinkingBudget=0, else try next candidate
+            err_body = ""
+            try:
+                err_body = http_exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            if http_exc.code == 400 and "thinking" in err_body.lower():
+                payload["generationConfig"].pop("thinkingConfig", None)
+                try:
+                    resp = _post_json(url, payload, timeout=timeout)
+                    cand = (resp.get("candidates") or [{}])[0]
+                    resp_parts = cand.get("content", {}).get("parts") or [{}]
+                    joined_text = "\n".join(str(p.get("text") or "") for p in resp_parts if p.get("text")) or "{}"
+                    grounded = bool(cand.get("groundingMetadata"))
+                    parsed = _extract_json_object(joined_text)
+                    _WORKING_MODEL_CACHE[model_candidates] = model_id
+                    return parsed, grounded
+                except Exception as retry_exc:
+                    last_err = retry_exc
+                    continue
+            last_err = RuntimeError(f"Gemini {model_id} HTTP {http_exc.code}: {err_body[:180]}")
+            if http_exc.code in (400, 403, 404, 429):
+                continue
+            raise last_err from http_exc
+        except Exception as exc:
+            last_err = exc
+            continue
+
+    raise RuntimeError(f"All Gemini candidate models failed: {last_err}")
 
 
-def _free_mymemory_translate(text: str, src_iso: str, dst_iso: str) -> str:
-    """Fallback text translator when ONLY DEEPGRAM_API_KEY is configured without an LLM key."""
-    q = urllib.parse.quote(text[:450])
-    pair = urllib.parse.quote(f"{src_iso}|{dst_iso}")
-    url = f"https://api.mymemory.translated.net/get?q={q}&langpair={pair}"
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "MemoMindLiveAgent/1.0"})
-        with urllib.request.urlopen(req, timeout=3.0) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        out = str(data.get("responseData", {}).get("translatedText") or "").strip()
-        return out or text
-    except Exception:
-        return text
-
+# ---------------------------------------------------------------------------
+# Track 1: Ultra-Fast Gemini Translation & Transcription
+# ---------------------------------------------------------------------------
 
 def run_track1_from_text(
     utterance: str,
     *,
     your_lang: str,
     speaker_lang: str,
-    mode: str,
+    mode: str = "gemini",
     translate_only: bool = False,
     prev_context: str = "",
 ) -> Track1Result:
-    load_local_dotenv()
-    if mode == "demo" or not (os.environ.get("GEMINI_API_KEY") or os.environ.get("OPENAI_API_KEY")):
-        if os.environ.get("DEEPGRAM_API_KEY") and mode != "demo":
-            src_iso = speaker_lang_iso(speaker_lang) or "fr"
-            dst_iso = speaker_lang_iso(your_lang) or "en"
-            tr = _free_mymemory_translate(utterance, src_iso, dst_iso)
-            return Track1Result(
-                source_text=utterance,
-                source_lang=src_iso.upper(),
-                translated_text=tr,
-                needs_research=False,
-                search_query="",
-            )
+    if mode == "demo" or not get_gemini_api_key():
         return _demo_track1(utterance, your_lang=your_lang)
 
-    ctx_line = f"Previous subtitle context (for continuity only, do NOT repeat): {prev_context!r}\n" if prev_context else ""
+    src_short = lang_to_short_code(speaker_lang, default="FR").upper()
+    ctx_line = (
+        f"Previous subtitle context (for continuity only, do NOT repeat): {prev_context!r}\n"
+        if prev_context
+        else ""
+    )
+
     if translate_only:
         prompt = (
-            f"Translate this live {speaker_lang} utterance naturally and concisely into {your_lang}.\n"
+            f"Translate this live {speaker_lang} transcript naturally and concisely into {your_lang}.\n"
             f"{ctx_line}"
-            f"Utterance: {utterance!r}\n"
-            'Return JSON: {"source_lang": "FR", "translated_text": "..."}'
+            f"Transcript: {utterance!r}\n"
+            f'Return JSON only: {{"source_lang": "{src_short}", "translated_text": "..."}}'
         )
-        data = _llm_json(prompt, mode=mode)
+        data, _ = _gemini_generate_json(
+            prompt, model_candidates=GEMINI_FAST_AUDIO_MODELS, timeout=5.5
+        )
         return Track1Result(
             source_text=utterance,
-            source_lang=str(data.get("source_lang") or (speaker_lang_iso(speaker_lang) or "AUTO")).upper(),
+            source_lang=str(data.get("source_lang") or src_short).upper(),
             translated_text=str(data.get("translated_text") or utterance),
             needs_research=False,
             search_query="",
         )
 
     prompt = (
-        f"You are a low-latency real-time conversation translator.\n"
+        f"You are a low-latency real-time smart-glasses conversation translator.\n"
         f"Wearer's display language: {your_lang}\n"
         f"Speaker's hint language: {speaker_lang}\n"
         f"{ctx_line}"
@@ -395,10 +355,10 @@ def run_track1_from_text(
         '  "needs_research": boolean (true if the speaker asked a question, requested facts/numbers, or made a verifiable claim),\n'
         '  "search_query": concise English search query to look up the answer (empty string if needs_research is false).'
     )
-    data = _llm_json(prompt, mode=mode)
+    data, _ = _gemini_generate_json(prompt, model_candidates=GEMINI_FAST_AUDIO_MODELS, timeout=6.5)
     return Track1Result(
         source_text=utterance,
-        source_lang=str(data.get("source_lang") or "AUTO"),
+        source_lang=str(data.get("source_lang") or src_short).upper(),
         translated_text=str(data.get("translated_text") or utterance),
         needs_research=bool(data.get("needs_research", True)),
         search_query=str(data.get("search_query") or utterance),
@@ -411,19 +371,11 @@ def run_track1_from_audio(
     mime_type: str = "audio/ogg",
     your_lang: str = "English",
     speaker_lang: str = "French",
-    mode: str = "auto",
+    mode: str = "gemini",
     translate_only: bool = False,
     prev_context: str = "",
 ) -> Track1Result | None:
-    """Transcribe & translate raw audio (`audio/ogg` Opus or `audio/wav` 16kHz PCM)."""
-    load_local_dotenv()
-    dg_key = os.environ.get("DEEPGRAM_API_KEY")
-    gemini_key = os.environ.get("GEMINI_API_KEY")
-    openai_key = os.environ.get("OPENAI_API_KEY")
-
-    iso_src = speaker_lang_iso(speaker_lang)
-    iso_dst = speaker_lang_iso(your_lang) or "en"
-
+    """Single-hop Gemini 3.5 Flash-Lite audio transcription + translation (`audio/ogg` Opus or `audio/wav`)."""
     if mode == "demo":
         return Track1Result(
             source_text="Bienvenue à tous dans cette édition spéciale consacrée à l'économie et aux nouvelles technologies.",
@@ -433,111 +385,50 @@ def run_track1_from_audio(
             search_query="" if translate_only else "French economy new technologies report",
         )
 
-    if not (dg_key or gemini_key or openai_key):
+    if not get_gemini_api_key():
         return None
 
-    # Path A: Deepgram Nova-3 STT (~250ms, pinned to language=fr when French!) -> fast translation
-    if dg_key and mode in ("auto", "deepgram"):
-        transcript, detected = _deepgram_stt_audio(
-            audio_bytes, dg_key, mime_type=mime_type, iso_lang=iso_src
+    src_short = lang_to_short_code(speaker_lang, default="FR").upper()
+    ctx_hint = (
+        f"Previous subtitle for context continuity (do NOT repeat it): {prev_context!r}\n"
+        if prev_context
+        else ""
+    )
+
+    if translate_only:
+        prompt = (
+            f"Listen to this {speaker_lang} audio clip and translate only what is spoken in THIS clip "
+            f"naturally and concisely into {your_lang}.\n"
+            f"{ctx_hint}"
+            "If the clip contains only silence, background music, or unintelligible noise, return empty strings.\n"
+            f'Return JSON with exact keys: {{"source_text": "...", "source_lang": "{src_short}", "translated_text": "..."}}'
         )
-        if not transcript or _is_silence_hallucination(transcript):
-            return None
-        res = run_track1_from_text(
-            transcript,
-            your_lang=your_lang,
-            speaker_lang=speaker_lang,
-            mode=mode,
-            translate_only=translate_only,
-            prev_context=prev_context,
-        )
-        return Track1Result(
-            source_text=res.source_text,
-            source_lang=detected or res.source_lang,
-            translated_text=res.translated_text,
-            needs_research=res.needs_research,
-            search_query=res.search_query,
+    else:
+        prompt = (
+            f"Transcribe this {speaker_lang} speech audio and translate it into {your_lang}.\n"
+            f"{ctx_hint}"
+            "If there is no intelligible speech, set source_text to empty string.\n"
+            "Return JSON with exact keys: source_text, source_lang, translated_text, needs_research (bool), search_query (English)."
         )
 
-    # Path B: Gemini 2.5 Flash single-hop audio -> translation (thinkingBudget=0 -> ~450-750ms)
-    if gemini_key and mode in ("auto", "gemini"):
-        ctx_hint = (
-            f"Previous subtitle for context continuity (do NOT repeat it): {prev_context!r}\n"
-            if prev_context
-            else ""
-        )
-        if translate_only:
-            prompt = (
-                f"Listen to this {speaker_lang} audio clip and translate only what is spoken in THIS clip "
-                f"naturally and concisely into {your_lang}.\n"
-                f"{ctx_hint}"
-                "If the clip contains only silence, music, or unintelligible noise, return empty strings.\n"
-                'Return JSON with exact keys: {"source_text": "...", "source_lang": "'
-                + (iso_src or "FR").upper()
-                + '", "translated_text": "..."}'
-            )
-        else:
-            prompt = (
-                f"Transcribe this {speaker_lang} speech audio and translate it into {your_lang}.\n"
-                f"{ctx_hint}"
-                "If there is no intelligible speech, set source_text to empty string.\n"
-                "Return JSON with exact keys: source_text, source_lang, translated_text, needs_research (bool), search_query (English)."
-            )
-        data = _llm_json(prompt, mode="gemini", audio_bytes=audio_bytes, audio_mime=mime_type)
-        src = str(data.get("source_text") or "").strip()
-        tr = str(data.get("translated_text") or "").strip()
-        if not src or not tr or _is_silence_hallucination(src):
-            return None
-        return Track1Result(
-            source_text=src,
-            source_lang=str(data.get("source_lang") or (iso_src or "FR")).upper(),
-            translated_text=tr,
-            needs_research=False if translate_only else bool(data.get("needs_research", False)),
-            search_query="" if translate_only else str(data.get("search_query") or src),
-        )
-
-    # Path C: OpenAI audio -> single-hop /v1/audio/translations when translate_only -> English!
-    if openai_key:
-        if translate_only and iso_dst == "en":
-            en_text = _openai_multipart_audio(
-                "https://api.openai.com/v1/audio/translations",
-                audio_bytes,
-                openai_key,
-                model="whisper-1",
-                mime_type=mime_type,
-                prompt_hint=prev_context,
-            )
-            if not en_text or _is_silence_hallucination(en_text):
-                return None
-            return Track1Result(
-                source_text=f"[{(iso_src or 'FR').upper()} audio]",
-                source_lang=(iso_src or "FR").upper(),
-                translated_text=en_text,
-                needs_research=False,
-                search_query="",
-            )
-
-        transcript = _openai_multipart_audio(
-            "https://api.openai.com/v1/audio/transcriptions",
-            audio_bytes,
-            openai_key,
-            model="gpt-4o-mini-transcribe",
-            mime_type=mime_type,
-            iso_lang=iso_src,
-            prompt_hint=prev_context,
-        )
-        if not transcript or _is_silence_hallucination(transcript):
-            return None
-        return run_track1_from_text(
-            transcript,
-            your_lang=your_lang,
-            speaker_lang=speaker_lang,
-            mode="openai",
-            translate_only=translate_only,
-            prev_context=prev_context,
-        )
-
-    return None
+    data, _ = _gemini_generate_json(
+        prompt,
+        model_candidates=GEMINI_FAST_AUDIO_MODELS,
+        audio_bytes=audio_bytes,
+        audio_mime=mime_type,
+        timeout=7.5,
+    )
+    src = str(data.get("source_text") or "").strip()
+    tr = str(data.get("translated_text") or "").strip()
+    if not src or not tr or is_silence_hallucination(src):
+        return None
+    return Track1Result(
+        source_text=src,
+        source_lang=str(data.get("source_lang") or src_short).upper(),
+        translated_text=tr,
+        needs_research=False if translate_only else bool(data.get("needs_research", False)),
+        search_query="" if translate_only else str(data.get("search_query") or src),
+    )
 
 
 def run_track1_from_ogg(
@@ -545,7 +436,7 @@ def run_track1_from_ogg(
     *,
     your_lang: str,
     speaker_lang: str,
-    mode: str,
+    mode: str = "gemini",
 ) -> Track1Result | None:
     """Backwards-compatible Ogg Opus entrypoint used by pc_agent/server.py."""
     return run_track1_from_audio(
@@ -558,7 +449,7 @@ def run_track1_from_ogg(
 
 
 # ---------------------------------------------------------------------------
-# Track 2: Answer Synthesis in the Speaker's Original Language
+# Track 2: Gemini 4 Hydrogen Grounded Research + Original-Language Reply
 # ---------------------------------------------------------------------------
 
 def synthesize_track2_answer(
@@ -566,28 +457,46 @@ def synthesize_track2_answer(
     snippets: list[RetrievedSnippet],
     *,
     your_lang: str,
-    mode: str,
+    mode: str = "gemini",
 ) -> Track2Answer:
-    load_local_dotenv()
-    sources = sorted({s.source for s in snippets}) or ["llm"]
-    if mode == "demo" or not (os.environ.get("GEMINI_API_KEY") or os.environ.get("OPENAI_API_KEY")):
+    sources = sorted({s.source for s in snippets})
+    if mode == "demo" or not get_gemini_api_key():
         return _demo_track2(track1, snippets, your_lang=your_lang)
 
+    use_search_grounding = len(snippets) == 0 or snippets[0].score < 3.0
     context_block = "\n\n".join(f"[{s.source}] {s.text}" for s in snippets) or (
-        "(No external snippets matched; answer from general knowledge if certain, or state briefly what needs checking.)"
+        "(Use Google Search grounding or verified knowledge to answer accurately.)"
     )
     prompt = (
         "You are a smart-glasses teleprompter assistant helping the wearer reply in a live conversation.\n"
         f"Speaker's utterance ({track1.source_lang}): {track1.source_text!r}\n"
         f"Translation ({your_lang}): {track1.translated_text!r}\n\n"
-        f"Retrieved verified facts:\n{context_block}\n\n"
+        f"Local knowledge-base facts:\n{context_block}\n\n"
         "Write a natural, spoken-style reply IN THE SPEAKER'S ORIGINAL LANGUAGE "
         f"({track1.source_lang}) that the wearer can read aloud off a 600x350 smart-glasses HUD.\n"
         "Keep it strictly under 28 words (1-2 crisp sentences). Include a very short meaning gloss "
         f"in {your_lang} (under 12 words) so the wearer knows what they are saying.\n"
-        'Return JSON with exact keys: "answer_in_source_lang", "meaning_gloss".'
+        'Return ONLY a valid JSON object with exact keys: {"answer_in_source_lang": "...", "meaning_gloss": "..."}'
     )
-    data = _llm_json(prompt, mode=mode)
+    try:
+        data, grounded = _gemini_generate_json(
+            prompt,
+            model_candidates=GEMINI_RESEARCH_MODELS,
+            use_google_search=use_search_grounding,
+            timeout=8.5,
+        )
+        if grounded and "google_search" not in sources:
+            sources.append("gemini_google_search")
+    except Exception:
+        data, _ = _gemini_generate_json(
+            prompt,
+            model_candidates=GEMINI_FAST_AUDIO_MODELS,
+            use_google_search=False,
+            timeout=7.0,
+        )
+    if not sources:
+        sources = ["gemini"]
+
     return Track2Answer(
         answer_in_source_lang=str(data.get("answer_in_source_lang") or ""),
         meaning_gloss=str(data.get("meaning_gloss") or ""),
@@ -597,7 +506,7 @@ def synthesize_track2_answer(
 
 
 # ---------------------------------------------------------------------------
-# Zero-Key Built-in Demo / Test Mode (Interactive Text / Explicit --mode demo)
+# Offline Demo Fallback (Only used when --mode demo or no GEMINI_API_KEY)
 # ---------------------------------------------------------------------------
 
 def _demo_track1(utterance: str, *, your_lang: str) -> Track1Result:
@@ -618,13 +527,13 @@ def _demo_track1(utterance: str, *, your_lang: str) -> Track1Result:
             needs_research=True,
             search_query="MemoMind One battery life HUD display resolution 600 350",
         )
-    if any(w in u.lower() for w in ("quelles", "banque", "taux", "bonjour", "combien", "bienvenue", "france")):
+    if any(w in u.lower() for w in ("quelles", "banque", "taux", "bonjour", "combien", "bienvenue", "france", "lunettes")):
         return Track1Result(
             source_text=u,
             source_lang="FR",
-            translated_text="What is the latest update on Bank of Canada policy interest rates?",
-            needs_research=True,
-            search_query="Bank of Canada policy interest rate latest announcement",
+            translated_text="Hello everyone! Today in this video we analyze why smart glasses transform real-time translation.",
+            needs_research=("?" in u or "banque" in u.lower()),
+            search_query="Bank of Canada policy interest rate latest announcement" if "banque" in u.lower() else "",
         )
     return Track1Result(
         source_text=u,
@@ -659,7 +568,7 @@ def _demo_track2(
             sources_used=sources,
         )
     if track1.source_lang == "FR":
-        fact_hint = snippets[0].text[:110] + "…" if snippets else "Vérifiez le dernier communiqué officiel."
+        fact_hint = snippets[0].text[:95] + "…" if snippets else "Vérifié en direct."
         return Track2Answer(
             answer_in_source_lang="Nous suivons de près le taux directeur actuel de la Banque du Canada avant notre décision.",
             meaning_gloss=f"Monitoring current BoC rate ({fact_hint})",

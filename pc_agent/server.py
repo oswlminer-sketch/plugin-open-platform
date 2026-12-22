@@ -1,14 +1,10 @@
 #!/usr/bin/env python3
-"""MemoMind PC Parallel Conversation Agent Server (Track 1 Fast Translation + Track 2 Async Research).
+"""MemoMind PC Parallel Conversation Agent Server (Pure Gemini Stack).
 
 Usage on Windows (inside D:\\Code\\Memo):
     pip install websockets
+    $env:GEMINI_API_KEY="your-gemini-key"
     py pc_agent\\server.py
-
-Optional cloud keys (auto-detected if set; otherwise runs in zero-key Demo Mode):
-    $env:GEMINI_API_KEY="your-key"
-    # or $env:OPENAI_API_KEY="your-key"
-    # or $env:DEEPGRAM_API_KEY="your-key"
 """
 
 from __future__ import annotations
@@ -317,14 +313,14 @@ async def ws_client_handler(ws, *, mode: str, kb: LocalKnowledgeBase) -> None:
 
 
 async def main() -> None:
-    parser = argparse.ArgumentParser(description="MemoMind PC Parallel Conversation Agent")
+    parser = argparse.ArgumentParser(description="MemoMind PC Parallel Conversation Agent (Gemini)")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument(
         "--mode",
-        choices=("auto", "demo", "gemini", "openai", "deepgram"),
-        default="auto",
-        help="AI provider mode (default: auto-detect API keys, fallback to demo)",
+        choices=("gemini", "demo"),
+        default="gemini",
+        help="Gemini live mode (default: gemini if GEMINI_API_KEY is set, else demo)",
     )
     args = parser.parse_args()
 
@@ -333,13 +329,12 @@ async def main() -> None:
     lan_ip = get_lan_ip()
 
     print("=" * 66)
-    print(" MemoMind PC Parallel Conversation Agent")
+    print(" MemoMind PC Parallel Conversation Agent (Google Gemini)")
     print(f" Listening on:   ws://{lan_ip}:{args.port}  (bind {args.host}:{args.port})")
     print(f" Knowledge Base: {len(kb.chunks)} chunks indexed from {KB_DIR}")
-    print(f" Providers:      {', '.join(providers)} (selected mode: {args.mode})")
-    if providers == ["demo"]:
-        print(" Tip: Running in zero-key DEMO mode. Set GEMINI_API_KEY, OPENAI_API_KEY,")
-        print("      or DEEPGRAM_API_KEY in PowerShell to enable live cloud STT + LLM.")
+    print(f" Gemini Stack:   {', '.join(providers)}")
+    if not providers[0].startswith("gemini"):
+        print(" Tip: Set GEMINI_API_KEY in PowerShell or pc_agent\\.env to enable live Gemini models.")
     print("=" * 66)
 
     async with websockets.serve(
