@@ -1,33 +1,44 @@
 # MemoMind PC Parallel Conversation Agent (`pc_agent/`)
 
-Runs the dual-track real-time conversation pipeline on your Windows PC (`192.168.1.138:8765`), paired with:
-- **Phone Relay:** `PhoneSDK/examples/live-conv-agent` (`PhoneSDK/dist/live-conv-agent-0.1.0.mmpkg`)
-- **Glasses Dual-Zone HUD:** `GlassSDK/examples/live_conv_agent` (`GlassSDK/build-host/.build/live_conv_agent/live_conv_agent.gmp`)
+Supports **two deployment modes**:
+1. **Direct Windows PC ↔ Physical Glasses over Bluetooth (`direct_bt_glasses.py`)** — **No Phone App or `Developer Workspace` required!** Uses retail firmware's built-in GM Bluetooth commands (`0x7033` SPP / `0x2021` BLE GATT), built-in Native Translation/Teleprompter/Notification HUD (`0x03`/`0x04`/`0x05`), and built-in `16 kHz` Opus Mic stream (`0x2024` SPP).
+2. **Paired Custom Plugins (`server.py` + `live-conv-agent.mmpkg` + `live_conv_agent.gmp`)** — For Desktop Studio simulator or whitelisted Phone App `Developer Workspace`.
 
-## Quick Start on Windows (`D:\Code\Memo`)
+---
+
+## Mode A: Direct PC ↔ Physical Glasses over Bluetooth (No Phone App)
+
+1. Disconnect the glasses from your phone's Bluetooth, put the glasses **on your head** (unfolded and awake), and pair/connect them in **Windows Settings → Bluetooth & devices**.
+2. Run in PowerShell (`D:\Code\Memo`):
+
+```powershell
+cd D:\Code\Memo
+git pull origin main
+py -m pip install -r pc_agent\requirements.txt
+
+# Optional: enable live cloud STT + LLM + RAG (otherwise starts in zero-key Demo Mode)
+# $env:GEMINI_API_KEY = "your-gemini-key"
+# $env:OPENAI_API_KEY = "your-openai-key"
+# $env:DEEPGRAM_API_KEY = "your-deepgram-key"
+
+py pc_agent\direct_bt_glasses.py
+```
+
+* As soon as it connects, your physical lenses will display **`[PC AGENT ONLINE]`**, and your PowerShell console will show real firmware info, battery %, and an interactive prompt (`1`, `2`, `3`, `p` to pin/unpin, or type any foreign-language question) alongside live glasses microphone capture!
+* Helpful flags:
+  * `py pc_agent\direct_bt_glasses.py --list-devices` — list paired Windows Bluetooth devices & MAC addresses
+  * `py pc_agent\direct_bt_glasses.py --address AA:BB:CC:DD:EE:FF` — target a specific MAC address
+  * `py pc_agent\direct_bt_glasses.py --hud notification` (or `--hud teleprompter`) — switch retail HUD display mode
+
+---
+
+## Mode B: Phone Relay / Desktop Studio Server (`server.py`)
 
 ```powershell
 cd D:\Code\Memo
 py -m pip install -r pc_agent\requirements.txt
-
-# 1. Run immediately in zero-key Demo/Test Mode:
-py pc_agent\server.py
-
-# 2. Or enable live Cloud STT + Translation + Research by setting any key(s):
-$env:GEMINI_API_KEY = "your-gemini-key"
-# Optional alternatives:
-# $env:OPENAI_API_KEY = "your-openai-key"
-# $env:DEEPGRAM_API_KEY = "your-deepgram-key"
 py pc_agent\server.py
 ```
 
-If Windows Defender Firewall prompts when `python.exe` binds TCP port `8765`, allow **Private networks** so your phone on the same Wi-Fi can connect to `ws://192.168.1.138:8765`.
-
 ## Adding Your Own Local Notes / Knowledge Base
-Drop any `.md`, `.txt`, or `.json` files into `pc_agent/knowledge_base/`. They are indexed automatically at server startup and searched in `<2 ms` whenever the speaker asks a question.
-
-## Glasses Temple / BLE Ring Controls
-- **1x Click:** Toggle **`PINNED` / `LIVE`** on the Bottom Answer Zone so incoming conversation never overwrites the answer while you are reading it aloud (new answers queue safely in a 3-card background ring buffer).
-- **2x Click (or Ring Down/Right):** Cycle through the last 3 researched answer cards.
-- **3x Click:** Hands-free pause/resume of the glasses `40 ms` Opus microphone stream.
-- **Long Press:** Clear/reset HUD.
+Drop any `.md`, `.txt`, or `.json` files into `pc_agent/knowledge_base/`. Both `direct_bt_glasses.py` and `server.py` index them automatically at startup and search them in `<2 ms`.
