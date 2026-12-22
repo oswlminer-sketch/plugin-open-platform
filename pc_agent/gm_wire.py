@@ -107,6 +107,19 @@ def parse_physical_frame(packet: bytes) -> tuple[int, int, int, int, int, bytes]
     return head, logical_len, packet[4], packet[5], packet[6], packet[7:-2]
 
 
+SYSTEM_STATUS_NAMES = {
+    0: "OK",
+    1: "GENERIC_ERROR",
+    2: "INVALID_CMD",
+    3: "INVALID_PARAM",
+    4: "NO_MEM",
+    5: "TIMEOUT",
+    6: "NOT_SUPPORTED",
+    7: "BUSY",
+    8: "RETRY",
+}
+
+
 @dataclass(frozen=True)
 class GMMessage:
     event_id: int
@@ -116,14 +129,26 @@ class GMMessage:
     tlvs: list[tuple[int, bytes]]
 
     @property
-    def is_empty_fragment_ack(self) -> bool:
+    def is_empty_body(self) -> bool:
         return len(self.body) == 0
 
     def status_code(self) -> int | None:
         for kind, val in self.tlvs:
             if kind in (TLV_STATUS, TLV_INT8) and len(val) == 1:
                 return val[0]
+        if len(self.body) == 0:
+            return 0
         return None
+
+    def status_summary(self) -> str:
+        code = self.status_code()
+        if code is None:
+            return f"tlvs={[k for k, _ in self.tlvs]} ({len(self.body)}B)"
+        label = SYSTEM_STATUS_NAMES.get(code, f"CODE_{code}")
+        extra = self.first_json_or_string()
+        if extra is not None:
+            return f"STATUS={code} ({label}: {extra})"
+        return f"STATUS={code} ({label})"
 
     def first_json_or_string(self):
         for kind, val in self.tlvs:
@@ -284,6 +309,21 @@ def build_translation_start(
     return encode_gm_frames(event_id, 0x03, cmd, tlv_string(title), frame_bytes=frame_bytes)
 
 
+def build_translation_rec_source(
+    event_id: int,
+    *,
+    from_phone: bool = False,
+    omni: bool = False,
+    frame_bytes: int = 512,
+) -> list[bytes]:
+    # 03/0C: source (0 glasses / 1 phone), direction (0 front / 1 omni); phone requires omni
+    src = 1 if from_phone else 0
+    direction = 1 if (omni or from_phone) else 0
+    return encode_gm_frames(
+        event_id, 0x03, 0x0C, tlv_uint8(src) + tlv_uint8(direction), frame_bytes=frame_bytes
+    )
+
+
 def build_translation_update(
     event_id: int,
     top_translated_text: str,
@@ -313,9 +353,14 @@ def build_translation_stop(
     return encode_gm_frames(event_id, 0x03, 0x02, b"", frame_bytes=frame_bytes)
 
 
-def build_teleprompter_start(event_id: int, frame_bytes: int = 512) -> list[bytes]:
-    # [width, height, cachePages, mode(1=manual), fontSize(2=large), lineWidth(3=wide), scene(1=actual)]
-    body = tlv_json([600, 350, 3, 1, 2, 3, 1])
+def build_teleprompter_start(
+    event_id: int,
+    *,
+    scene: int = 1,
+    frame_bytes: int = 512,
+) -> list[bytes]:
+    # [width, height, cachePages, mode(1=manual), fontSize(1=small), lineWidth(2=medium), scene(0=preview/1=actual)]
+    body = tlv_json([600, 350, 3, 1, 1, 2, scene])
     return encode_gm_frames(event_id, 0x04, 0x01, body, frame_bytes=frame_bytes)
 
 
@@ -324,8 +369,28 @@ def build_teleprompter_text(event_id: int, lines: list[str], frame_bytes: int = 
     return encode_gm_frames(event_id, 0x04, 0x05, body, frame_bytes=frame_bytes)
 
 
+def build_teleprompter_display_update(
+    event_id: int,
+    *,
+    display_mode: int = 1,
+    percentage: int = 0,
+    frame_bytes: int = 512,
+) -> list[bytes]:
+    body = tlv_uint8(display_mode) + tlv_uint8(percentage) + tlv_json([0, 0])
+    return encode_gm_frames(event_id, 0x04, 0x04, body, frame_bytes=frame_bytes)
+
+
 def build_teleprompter_stop(event_id: int, frame_bytes: int = 512) -> list[bytes]:
     return encode_gm_frames(event_id, 0x04, 0x02, b"", frame_bytes=frame_bytes)
+
+
+def build_notification_switch(
+    event_id: int,
+    enabled: bool = True,
+    *,
+    frame_bytes: int = 512,
+) -> list[bytes]:
+    return encode_gm_frames(event_id, 0x05, 0x03, tlv_uint8(1 if enabled else 0), frame_bytes=frame_bytes)
 
 
 def build_notification_push(
