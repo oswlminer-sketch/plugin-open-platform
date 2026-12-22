@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import collections
+import getpass
 import json
 import platform
 import re
@@ -62,11 +64,23 @@ from gm_wire import (
 from knowledge import LocalKnowledgeBase, live_web_search
 from ogg_opus import wrap_opus_frames_to_ogg
 from providers import (
+    ENV_PATH,
     Track1Result,
     detect_available_providers,
-    run_track1_from_ogg,
+    has_live_audio_provider,
+    run_track1_from_audio,
     run_track1_from_text,
+    save_key_to_local_dotenv,
     synthesize_track2_answer,
+)
+from win_audio import (
+    WAVE_MAPPER,
+    WindowsPCMMicStream,
+    list_windows_mics,
+    pcm16_rms,
+    pcm16_to_wav_bytes,
+    pick_preferred_pc_mic,
+    rms_level_bar,
 )
 
 HERE = Path(__file__).resolve().parent
@@ -688,6 +702,8 @@ class NativeHUDController:
         bottom_original_answer: str,
         *,
         is_final: bool = True,
+        notif_header: str | None = None,
+        extra_lines: list[str] | None = None,
     ) -> None:
         if not self.active:
             return
@@ -705,7 +721,7 @@ class NativeHUDController:
                     first_ack_timeout=0.55,
                 )
             elif self.mode == "teleprompter":
-                lines = [f"TR: {top_translation}", f">> {bottom_original_answer}"]
+                lines = extra_lines or [f"EN: {top_translation}", f">> {bottom_original_answer}"]
                 await self.transport.send_fire_or_ack(
                     lambda ev, fb: build_teleprompter_text(ev, lines, frame_bytes=fb),
                     first_ack_timeout=0.55,
@@ -723,11 +739,21 @@ class NativeHUDController:
                     return
                 nid = self._notif_seq
                 self._notif_seq += 1
+                if notif_header:
+                    title_str = notif_header[:64]
+                    body_str = (
+                        f"{top_translation}\n({bottom_original_answer})"
+                        if bottom_original_answer
+                        else top_translation
+                    )[:210]
+                else:
+                    title_str = top_translation[:64]
+                    body_str = bottom_original_answer[:190]
                 await self.transport.send_fire_or_ack(
                     lambda ev, fb: build_notification_push(
                         ev,
-                        title=top_translation[:64],
-                        content=bottom_original_answer[:180],
+                        title=title_str,
+                        content=body_str,
                         notif_id=nid,
                         frame_bytes=fb,
                     ),
@@ -780,7 +806,47 @@ async def heartbeat_keepalive_loop(transport: BaseGMTransport, interval: float =
 
 
 # ---------------------------------------------------------------------------
-# Direct Glasses Opus Microphone Capture Task (SPP 0x2024)
+# Local API Key Setup Helper (Runs locally on Windows PowerShell, saves to .env)
+# ---------------------------------------------------------------------------
+
+def ensure_local_api_key_interactive(mode: str, mic_pref: str) -> None:
+    """Check if an STT/translation API key exists locally; prompt once in local PowerShell if missing."""
+    if mode == "demo" or mic_pref == "none" or has_live_audio_provider():
+        return
+    if not sys.stdin or not sys.stdin.isatty():
+        return
+
+    print("\n" + "!" * 68)
+    print(" [API Key Needed for Live French Video Speech-to-Text]")
+    print("   No GEMINI_API_KEY, OPENAI_API_KEY, or DEEPGRAM_API_KEY found yet.")
+    print(f"   Paste a key below to save locally to {ENV_PATH} (gitignored),")
+    print("   or press Enter to skip live audio STT and test via typed console:")
+    print("!" * 68)
+    try:
+        raw = getpass.getpass("  Paste API Key (AIza... / sk-... / Deepgram, hidden) > ").strip()
+    except Exception:
+        raw = input("  Paste API Key (AIza... / sk-... / Deepgram) > ").strip()
+
+    if not raw:
+        print("  [Note] Continuing without cloud STT key (console text presets 1/2/3/f still work).")
+        return
+
+    if "=" in raw:
+        k, v = raw.split("=", 1)
+        env_var, key_val = k.strip(), v.strip().strip('"').strip("'")
+    elif raw.startswith("AIza"):
+        env_var, key_val = "GEMINI_API_KEY", raw
+    elif raw.startswith("sk-"):
+        env_var, key_val = "OPENAI_API_KEY", raw
+    else:
+        env_var, key_val = "DEEPGRAM_API_KEY", raw
+
+    save_key_to_local_dotenv(env_var, key_val)
+    print(f"  [OK] Saved {env_var} locally to {ENV_PATH}!")
+
+
+# ---------------------------------------------------------------------------
+# Dual Audio Capture: Glasses SPP 0x2024 Opus + Windows 16kHz PCM Mic Fallback
 # ---------------------------------------------------------------------------
 
 async def probe_recording_rfcomm_channel(
@@ -803,7 +869,6 @@ async def probe_recording_rfcomm_channel(
     except Exception:
         pass
 
-    # Prefer other advertised RFCOMM channels from SDP if present; only probe 1..6 if SDP was empty
     candidate_channels = [
         ch for ch in sdp_map.values() if ch != exclude_channel
     ] or [ch for ch in range(1, 7) if ch != exclude_channel]
@@ -832,8 +897,121 @@ async def probe_recording_rfcomm_channel(
     return None
 
 
-async def start_and_run_spp_mic(
-    mac: str,
+async def run_windows_pcm_mic_loop(
+    device_id: int,
+    hud: NativeHUDController,
+    kb: LocalKnowledgeBase,
+    *,
+    your_lang: str,
+    speaker_lang: str,
+    provider_mode: str,
+    state: dict,
+) -> None:
+    """Capture live 16 kHz mono PCM from Windows microphone (works over BOTH BLE-GATT and Classic SPP!)."""
+    mics = list_windows_mics()
+    chosen_id = pick_preferred_pc_mic(mics, avoid_bluetooth_hfp=True) if device_id < 0 else device_id
+    chosen_name = next((m.name for m in mics if m.device_id == chosen_id), f"Device {chosen_id}")
+
+    print(f"\n  [PC Mic] Opening Windows 16kHz microphone: [{chosen_id}] {chosen_name}")
+    if len(mics) > 1:
+        others = ", ".join(f"[{m.device_id}] {m.name}" for m in mics)
+        print(f"  [PC Mic] Available Windows mics: {others} (type 'mic' + Enter to switch)")
+
+    stream = WindowsPCMMicStream(device_id=chosen_id, sample_rate=16000, chunk_ms=100)
+    try:
+        stream.open()
+    except Exception as exc:
+        print(f"  [PC Mic Error] Could not open Windows microphone: {exc}")
+        return
+
+    mode_banner = (
+        f"LIVE {speaker_lang.upper()} -> {your_lang.upper()} SUBTITLES"
+        if state.get("translate_only")
+        else f"PARALLEL {speaker_lang.upper()} TRANSLATION + RESEARCH"
+    )
+    print(f"  [PC Mic] LIVE ({mode_banner})! Play your {speaker_lang} video near the mic now...")
+
+    pre_roll: collections.deque[bytes] = collections.deque(maxlen=2)  # 200ms pre-speech buffer
+    active_chunks: list[bytes] = []
+    silence_chunks = 0
+    noise_floor = 110.0
+    sem = asyncio.Semaphore(2)
+    warned_no_key = False
+
+    try:
+        async for pcm_chunk in stream.chunks():
+            rms = pcm16_rms(pcm_chunk)
+            threshold = max(165.0, min(650.0, noise_floor * 2.15))
+            is_speech = rms >= threshold
+
+            if not active_chunks and not is_speech:
+                noise_floor = 0.94 * noise_floor + 0.06 * max(50.0, rms)
+                pre_roll.append(pcm_chunk)
+                continue
+
+            if is_speech:
+                if not active_chunks and pre_roll:
+                    active_chunks.extend(pre_roll)
+                    pre_roll.clear()
+                active_chunks.append(pcm_chunk)
+                silence_chunks = 0
+            else:
+                active_chunks.append(pcm_chunk)
+                silence_chunks += 1
+
+            # Cut chunk at: >=1.0s speech + 300ms breath pause, OR 2.4s continuous video speech!
+            max_chunks = 24 if state.get("translate_only") else 32
+            if (len(active_chunks) >= 11 and silence_chunks >= 3) or len(active_chunks) >= max_chunks:
+                raw_pcm = b"".join(active_chunks)
+                dur_s = len(raw_pcm) / 32000.0
+                # Retain last 100ms as pre-roll if cut mid-stream so word boundaries stay intact
+                pre_roll.clear()
+                if silence_chunks == 0 and active_chunks:
+                    pre_roll.append(active_chunks[-1])
+                active_chunks.clear()
+                silence_chunks = 0
+
+                if provider_mode != "demo" and not has_live_audio_provider():
+                    if not warned_no_key:
+                        warned_no_key = True
+                        print(
+                            f"\n  [!] Heard {dur_s:.1f}s audio [{rms_level_bar(rms)}], but no API key is set!"
+                            f"\n      Set GEMINI_API_KEY / OPENAI_API_KEY / DEEPGRAM_API_KEY in {ENV_PATH} and restart."
+                        )
+                    continue
+
+                if sem.locked():
+                    continue
+                seq_id = state["next_audio_seq"]
+                state["next_audio_seq"] = seq_id + 1
+                wav_bytes = pcm16_to_wav_bytes(raw_pcm, sample_rate=16000)
+                bar = rms_level_bar(rms)
+                print(f"\r  [Audio {bar}] {dur_s:.1f}s {speaker_lang} -> translating...", end="", flush=True)
+
+                asyncio.create_task(
+                    handle_audio_utterance_to_hud(
+                        wav_bytes,
+                        mime_type="audio/wav",
+                        seq_id=seq_id,
+                        sem=sem,
+                        hud=hud,
+                        kb=kb,
+                        your_lang=your_lang,
+                        speaker_lang=state.get("speaker_lang", speaker_lang),
+                        mode=provider_mode,
+                        state=state,
+                    )
+                )
+    except asyncio.CancelledError:
+        pass
+    finally:
+        stream.close()
+
+
+async def start_and_run_audio_capture(
+    mic_pref: str,
+    mic_device_id: int,
+    mac: str | None,
     explicit_rec_channel: int | None,
     sdp_map: dict[str, int],
     used_cmd_ch: int | None,
@@ -846,23 +1024,45 @@ async def start_and_run_spp_mic(
     provider_mode: str,
     state: dict,
 ) -> None:
-    rec_ch = explicit_rec_channel or await probe_recording_rfcomm_channel(
-        mac, sdp_map=sdp_map, exclude_channel=used_cmd_ch, cmd_transport=cmd_transport
-    )
-    if not rec_ch or rec_ch == used_cmd_ch:
-        print("\n  [Mic Note] Recording SPP (0x2024) channel not advertised on this link; use interactive console (1/2/3/type) or --rec-channel <N>.")
+    if mic_pref == "none":
         return
-    await run_spp_opus_mic_loop(
-        mac,
-        rec_ch,
-        cmd_transport,
-        hud,
-        kb,
-        your_lang=your_lang,
-        speaker_lang=speaker_lang,
-        provider_mode=provider_mode,
-        state=state,
-    )
+
+    if mic_pref in ("auto", "glasses") and isinstance(cmd_transport, SPPGMTransport) and mac:
+        rec_ch = explicit_rec_channel or await probe_recording_rfcomm_channel(
+            mac, sdp_map=sdp_map, exclude_channel=used_cmd_ch, cmd_transport=cmd_transport
+        )
+        if rec_ch and rec_ch != used_cmd_ch:
+            ok = await run_spp_opus_mic_loop(
+                mac,
+                rec_ch,
+                cmd_transport,
+                hud,
+                kb,
+                your_lang=your_lang,
+                speaker_lang=speaker_lang,
+                provider_mode=provider_mode,
+                state=state,
+            )
+            if ok or mic_pref == "glasses":
+                return
+        elif mic_pref == "glasses":
+            print("\n  [Mic] Recording SPP (0x2024) channel not detected on glasses.")
+            return
+
+    if platform.system() == "Windows":
+        if mic_pref == "auto":
+            print("\n  [Mic] Using Windows PC 16kHz Microphone for live audio capture (type 'mic' to change)...")
+        await run_windows_pcm_mic_loop(
+            mic_device_id,
+            hud,
+            kb,
+            your_lang=your_lang,
+            speaker_lang=speaker_lang,
+            provider_mode=provider_mode,
+            state=state,
+        )
+    else:
+        print("\n  [Mic Note] Direct audio fallback requires Windows winmm or Classic SPP 0x2024.")
 
 
 async def run_spp_opus_mic_loop(
@@ -876,44 +1076,45 @@ async def run_spp_opus_mic_loop(
     speaker_lang: str,
     provider_mode: str,
     state: dict,
-) -> None:
-    print(f"\n  [Mic] Configuring glasses ENC microphone (GM 01/2F)...")
+) -> bool:
+    print(f"\n  [Glasses Mic] Configuring glasses ENC microphone (GM 01/2F)...")
     try:
         cfg_resp = await cmd_transport.request(
             lambda ev, fb: build_audio_config(ev, enc_enabled=True, frame_bytes=fb),
             timeout=2.5,
         )
-        print(f"  [Mic] GM 01/2F -> {cfg_resp.status_summary()}")
+        print(f"  [Glasses Mic] GM 01/2F -> {cfg_resp.status_summary()}")
     except Exception as exc:
-        print(f"  [Mic] GM 01/2F warning: {exc}")
+        print(f"  [Glasses Mic] GM 01/2F warning: {exc}")
 
     try:
         rec_sock = await asyncio.to_thread(_open_rfcomm_blocking, mac, rec_channel, 2.5)
     except Exception as exc:
-        print(f"  [Mic] Could not open Recording SPP channel {rec_channel}: {exc}")
-        return
+        print(f"  [Glasses Mic] Could not open Recording SPP channel {rec_channel}: {exc}")
+        return False
 
     rec_sock.setblocking(False)
     loop = asyncio.get_running_loop()
     parser = RecordingStreamParser(compact_mode=True)
+    sem = asyncio.Semaphore(2)
+    warned_no_key = False
 
-    print(f"  [Mic] Connected to Recording SPP ({mac} ch {rec_channel}). Negotiating compact 40B Opus...")
+    print(f"  [Glasses Mic] Connected to Recording SPP ({mac} ch {rec_channel}). Negotiating 40B Opus...")
     try:
         await loop.sock_sendall(rec_sock, REC_NEGOTIATE_COMPACT)
-        # Wait up to 800 ms for 52 13 response (AUDIO_PROTOCOL.md)
         try:
             neg_bytes = await asyncio.wait_for(loop.sock_recv(rec_sock, 256), timeout=0.8)
             parser.feed(neg_bytes)
         except (asyncio.TimeoutError, TimeoutError):
             parser.compact_mode = False
-            print("  [Mic] No 52 13 compact reply within 800ms; using 49B legacy frame layout.")
+            print("  [Glasses Mic] No 52 13 compact reply within 800ms; using 49B legacy frame layout.")
 
         await loop.sock_sendall(rec_sock, REC_START_DEFAULT)
-        print("  [Mic] Glasses microphone LIVE! Speak to trigger parallel translation + research.")
+        print(f"  [Glasses Mic] LIVE! Play your {speaker_lang} video (use PC/phone speakers, not glasses audio!).")
 
         active_frames: list[bytes] = []
-        silence_frames = 0
-        demo_cooldown_until = 0.0
+        quiet_frames = 0
+        window_frames = 115 if state.get("translate_only") else 145  # ~2.3s rolling chunks for live video
 
         while True:
             chunk = await loop.sock_recv(rec_sock, 2048)
@@ -923,47 +1124,60 @@ async def run_spp_opus_mic_loop(
             if not frames:
                 continue
 
-            # Simple variance/non-zero activity check on 40-byte CBR/VBR Opus payload
-            unique_bytes = len(set(frames[0]))
-            is_speech = unique_bytes >= 14
-
-            if is_speech:
+            # Detect zero-padded DTX silence if firmware emits it; otherwise roll clean ~2.3s windows
+            non_dtx = any(len(f.rstrip(b"\x00")) >= 18 for f in frames)
+            if non_dtx:
                 active_frames.extend(frames)
-                silence_frames = 0
+                quiet_frames = 0
             elif active_frames:
-                silence_frames += len(frames)
+                quiet_frames += len(frames)
                 active_frames.extend(frames)
 
-            if (len(active_frames) >= 35 and silence_frames >= 18) or len(active_frames) >= 160:
+            if (len(active_frames) >= 45 and quiet_frames >= 12) or len(active_frames) >= window_frames:
                 utterance = active_frames[:]
                 active_frames.clear()
-                silence_frames = 0
+                quiet_frames = 0
 
-                providers = detect_available_providers()
-                if provider_mode == "demo" or providers == ["demo"]:
-                    if time.monotonic() < demo_cooldown_until:
-                        continue
-                    demo_cooldown_until = time.monotonic() + 6.0
+                if provider_mode != "demo" and not has_live_audio_provider():
+                    if not warned_no_key:
+                        warned_no_key = True
+                        print(
+                            f"\n  [!] Receiving glasses Opus mic audio, but no API key is set!"
+                            f"\n      Save GEMINI_API_KEY / OPENAI_API_KEY / DEEPGRAM_API_KEY in {ENV_PATH} and restart."
+                        )
+                    continue
+
+                if sem.locked():
+                    continue
+                seq_id = state["next_audio_seq"]
+                state["next_audio_seq"] = seq_id + 1
+                ogg_bytes = wrap_opus_frames_to_ogg(utterance)
 
                 asyncio.create_task(
-                    handle_opus_utterance_to_hud(
-                        utterance,
-                        hud,
-                        kb,
+                    handle_audio_utterance_to_hud(
+                        ogg_bytes,
+                        mime_type="audio/ogg",
+                        seq_id=seq_id,
+                        sem=sem,
+                        hud=hud,
+                        kb=kb,
                         your_lang=your_lang,
-                        speaker_lang=speaker_lang,
+                        speaker_lang=state.get("speaker_lang", speaker_lang),
                         mode=provider_mode,
                         state=state,
                     )
                 )
+        return True
     except asyncio.CancelledError:
         try:
             await loop.sock_sendall(rec_sock, REC_STOP)
             await asyncio.sleep(0.15)
         except Exception:
             pass
+        return True
     except Exception as exc:
-        print(f"  [Mic] Stream ended: {exc}")
+        print(f"  [Glasses Mic] Stream ended: {exc}")
+        return False
     finally:
         try:
             rec_sock.close()
@@ -972,7 +1186,7 @@ async def run_spp_opus_mic_loop(
 
 
 # ---------------------------------------------------------------------------
-# Parallel Track 1 + Track 2 Pipeline -> Direct Physical Glasses HUD
+# Live Subtitle Mode + Parallel Track 2 Research -> Physical Glasses HUD
 # ---------------------------------------------------------------------------
 
 async def run_dual_track_to_hud(
@@ -984,10 +1198,48 @@ async def run_dual_track_to_hud(
     your_lang: str,
     mode: str,
     state: dict,
+    seq_id: int | None = None,
 ) -> None:
+    # Drop stale out-of-order HTTP responses so subtitles always move forward
+    if seq_id is not None:
+        if seq_id < state.get("latest_applied_seq", 0):
+            return
+        state["latest_applied_seq"] = seq_id
+
+    t1_ms = int((time.perf_counter() - t0) * 1000)
+    translate_only = bool(state.get("translate_only", False))
+
+    # Update rolling context for smooth sentence continuation across 2.3s video chunks
+    state["prev_context"] = track1.translated_text
+
+    if translate_only:
+        prev_en = state.get("prev_en_subtitle", "")
+        curr_en = track1.translated_text
+        curr_src = track1.source_text
+        state["prev_en_subtitle"] = curr_en
+        state["last_top"] = curr_en
+        state["last_bottom"] = curr_src
+
+        print(f"\n  [{track1.source_lang}->{your_lang} · {t1_ms}ms] {curr_en}")
+        if curr_src and not curr_src.startswith("["):
+            print(f"     ({track1.source_lang}: {curr_src})")
+
+        tp_lines = (
+            [f"   {prev_en}", f">> {curr_en}", f"({track1.source_lang}: {curr_src[:80]})"]
+            if prev_en
+            else [f">> {curr_en}", f"({track1.source_lang}: {curr_src[:80]})"]
+        )
+        await hud.update_dual_zone(
+            curr_en,
+            curr_src,
+            is_final=True,
+            notif_header=f"{track1.source_lang} → {your_lang} Live",
+            extra_lines=tp_lines,
+        )
+        return
+
     top_line = f"[{track1.source_lang}->{your_lang}] {track1.translated_text}"
     state["last_top"] = top_line
-    t1_ms = int((time.perf_counter() - t0) * 1000)
     print(f"\n  [Track 1 · {t1_ms}ms] {top_line}")
 
     current_bottom = state.get("last_bottom", "Listening...")
@@ -1029,34 +1281,47 @@ async def run_dual_track_to_hud(
     await hud.update_dual_zone(top_line, formatted_bottom, is_final=True)
 
 
-async def handle_opus_utterance_to_hud(
-    opus_frames: list[bytes],
+async def handle_audio_utterance_to_hud(
+    audio_bytes: bytes,
+    *,
+    mime_type: str,
+    seq_id: int,
+    sem: asyncio.Semaphore,
     hud: NativeHUDController,
     kb: LocalKnowledgeBase,
-    *,
     your_lang: str,
     speaker_lang: str,
     mode: str,
     state: dict,
 ) -> None:
-    t0 = time.perf_counter()
-    ogg_bytes = wrap_opus_frames_to_ogg(opus_frames)
-    try:
-        track1 = await asyncio.to_thread(
-            run_track1_from_ogg,
-            ogg_bytes,
+    async with sem:
+        t0 = time.perf_counter()
+        try:
+            track1 = await asyncio.to_thread(
+                run_track1_from_audio,
+                audio_bytes,
+                mime_type=mime_type,
+                your_lang=your_lang,
+                speaker_lang=speaker_lang,
+                mode=mode,
+                translate_only=bool(state.get("translate_only", False)),
+                prev_context=str(state.get("prev_context", "")),
+            )
+        except Exception as exc:
+            print(f"\n  [Track 1 Audio Error] {exc}")
+            return
+        if track1 is None or not track1.translated_text:
+            return
+        await run_dual_track_to_hud(
+            track1,
+            t0,
+            hud,
+            kb,
             your_lang=your_lang,
-            speaker_lang=speaker_lang,
             mode=mode,
+            state=state,
+            seq_id=seq_id,
         )
-    except Exception as exc:
-        print(f"  [Track 1 Audio Error] {exc}")
-        return
-    if track1 is None or not track1.translated_text:
-        return
-    await run_dual_track_to_hud(
-        track1, t0, hud, kb, your_lang=your_lang, mode=mode, state=state
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -1064,6 +1329,7 @@ async def handle_opus_utterance_to_hud(
 # ---------------------------------------------------------------------------
 
 PRESETS = {
+    "f": "Bonjour à tous ! Aujourd'hui dans cette vidéo, nous analysons pourquoi les lunettes connectées transforment la traduction en temps réel.",
     "1": "500台を注文した場合、最短の納期と単価はどうなりますか？",
     "2": "¿Cuál es la duración de la batería de las gafas MemoMind One y qué resolución tiene la pantalla?",
     "3": "Quelles sont les dernières nouvelles sur les taux directeurs de la Banque du Canada ?",
@@ -1078,17 +1344,24 @@ async def interactive_console_loop(
     speaker_lang: str,
     mode: str,
     state: dict,
+    restart_mic_cb=None,
 ) -> None:
+    cur_mode_label = (
+        "LIVE SUBTITLES ONLY (Fast Video Translation)"
+        if state.get("translate_only")
+        else "TRANSLATION + RESEARCH AGENT"
+    )
     print("\n" + "-" * 68)
-    print(" INTERACTIVE GLASSES CONSOLE (Type & press Enter anytime):")
-    print("   1 -> Test Japanese B2B pricing/lead-time question (Local Docs RAG)")
-    print("   2 -> Test Spanish MemoMind One specs question (Local Docs RAG)")
-    print("   3 -> Test French Bank of Canada question (Live Web Search)")
-    print("   r -> Re-display current card on lenses (handy if notification auto-hid)")
-    print("   m -> Retry / switch HUD mode (translation -> teleprompter -> notification)")
-    print("   p -> Toggle PIN / UNPIN on the Bottom Answer line")
-    print("   q -> Quit cleanly and close HUD session")
-    print("   Or type ANY sentence/question in any language and press Enter!")
+    print(f" INTERACTIVE GLASSES CONSOLE | Mode: {cur_mode_label}")
+    print(f" Language: {state.get('speaker_lang', speaker_lang)} -> {your_lang}")
+    print("   f   -> Test instant French -> English video subtitle card")
+    print("   t   -> Toggle [LIVE TRANSLATE ONLY] <-> [TRANSLATE + RESEARCH AGENT]")
+    print("   mic -> Switch microphone (Glasses SPP Mic <-> Windows PC Microphone)")
+    print("   m   -> Retry / switch HUD mode (translation -> teleprompter -> notification)")
+    print("   r   -> Re-display current subtitle/card on lenses")
+    print("   p   -> Toggle PIN / UNPIN on the Bottom Answer line")
+    print("   1/2/3 -> Test JA / ES / FR research questions | q -> Quit")
+    print("   Or type ANY French sentence and press Enter!")
     print("-" * 68)
 
     hud_cycle = ("translation", "teleprompter", "notification")
@@ -1104,17 +1377,44 @@ async def interactive_console_loop(
         low = cmd.lower()
         if low in ("q", "quit", "exit"):
             break
+        if low == "t":
+            state["translate_only"] = not state.get("translate_only", False)
+            label = (
+                "LIVE SUBTITLES ONLY (Fast Video Translation)"
+                if state["translate_only"]
+                else "TRANSLATION + RESEARCH AGENT (Answers in Original Language)"
+            )
+            print(f"  [Mode] Switched to: {label}")
+            continue
+        if low == "mic" and callable(restart_mic_cb):
+            mics = list_windows_mics()
+            print("  Available Audio Inputs:")
+            print("    g -> Glasses built-in Opus SPP Microphone (0x2024)")
+            for m in mics:
+                print(f"    {m.device_id} -> Windows Mic: {m.name}")
+            sel = (await asyncio.to_thread(input, "  Select input [0 / g]: ")).strip().lower()
+            if sel == "g":
+                await restart_mic_cb("glasses", -1)
+            elif sel.isdigit():
+                await restart_mic_cb("pc", int(sel))
+            else:
+                await restart_mic_cb("pc", -1)
+            continue
         if low == "r":
             await hud.update_dual_zone(
                 state.get("last_top", "Ready"),
                 state.get("last_bottom", "Listening..."),
                 is_final=True,
+                notif_header=(
+                    f"{state.get('speaker_lang', speaker_lang)[:2].upper()} → {your_lang} Live"
+                    if state.get("translate_only")
+                    else None
+                ),
             )
             print(f"  [HUD] Re-pushed current card via {hud.mode}.")
             continue
         if low == "m":
             next_idx = (hud_cycle.index(hud.mode) + 1) % len(hud_cycle) if hud.mode in hud_cycle else 0
-            # Always try 'translation' first if currently on notification fallback, otherwise cycle
             target = "translation" if hud.mode == "notification" else hud_cycle[next_idx]
             desc = await hud.switch_mode(target)
             print(f"  [HUD] Active HUD mode is now: {desc}")
@@ -1122,6 +1422,11 @@ async def interactive_console_loop(
                 state.get("last_top", "Ready"),
                 state.get("last_bottom", "Listening..."),
                 is_final=True,
+                notif_header=(
+                    f"{state.get('speaker_lang', speaker_lang)[:2].upper()} → {your_lang} Live"
+                    if state.get("translate_only")
+                    else None
+                ),
             )
             continue
         if low == "p":
@@ -1134,15 +1439,17 @@ async def interactive_console_loop(
                 )
             continue
 
-        utterance = PRESETS.get(cmd, cmd)
+        utterance = PRESETS.get(low if low in PRESETS else cmd, cmd)
         t0 = time.perf_counter()
         try:
             track1 = await asyncio.to_thread(
                 run_track1_from_text,
                 utterance,
                 your_lang=your_lang,
-                speaker_lang=speaker_lang,
+                speaker_lang=state.get("speaker_lang", speaker_lang),
                 mode=mode,
+                translate_only=bool(state.get("translate_only", False)),
+                prev_context=str(state.get("prev_context", "")),
             )
             await run_dual_track_to_hud(
                 track1, t0, hud, kb, your_lang=your_lang, mode=mode, state=state
@@ -1151,33 +1458,64 @@ async def interactive_console_loop(
             print(f"  [Error] {exc}")
 
 
-async def main() -> int:
+async def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Direct Windows PC <-> MemoMind Glasses Bluetooth Agent")
     parser.add_argument("--address", help="Bluetooth MAC address (AA:BB:CC:DD:EE:FF), auto-detected if omitted")
     parser.add_argument("--cmd-channel", type=int, help="Explicit RFCOMM channel for GM commands")
     parser.add_argument("--rec-channel", type=int, help="Explicit RFCOMM channel for Opus mic recording")
     parser.add_argument("--hud", choices=("translation", "teleprompter", "notification"), default="translation")
     parser.add_argument("--your-lang", default="English")
-    parser.add_argument("--speaker-lang", default="Auto-Detect")
+    parser.add_argument("--speaker-lang", default="French")
+    parser.add_argument("--french", action="store_true", help="Pin speaker language to French (fr)")
+    parser.add_argument(
+        "--translate-only",
+        action="store_true",
+        help="Fast live video subtitle mode (French -> English translation first, no Track 2 web research)",
+    )
+    parser.add_argument(
+        "--mic",
+        choices=("auto", "glasses", "pc", "none"),
+        default="auto",
+        help="Audio capture source: 'auto' (Glasses SPP 0x2024 with Windows PC mic fallback), 'pc', 'glasses', or 'none'",
+    )
+    parser.add_argument("--mic-device", type=int, default=-1, help="Explicit Windows waveIn microphone index")
     parser.add_argument("--mode", choices=("auto", "demo", "gemini", "openai", "deepgram"), default="auto")
-    parser.add_argument("--no-mic", action="store_true", help="Skip opening 0x2024 Opus mic SPP stream")
-    parser.add_argument("--list-devices", action="store_true", help="List paired Bluetooth devices and exit")
-    args = parser.parse_args()
+    parser.add_argument("--no-mic", action="store_true", help="Alias for --mic none")
+    parser.add_argument("--list-devices", action="store_true", help="List paired Bluetooth & Mic devices and exit")
+    args = parser.parse_args(argv)
+
+    if args.french:
+        args.speaker_lang = "French"
+    mic_pref = "none" if args.no_mic else args.mic
 
     kb = LocalKnowledgeBase(KB_DIR)
+
+    if args.list_devices:
+        paired = discover_windows_paired_bt()
+        print("Paired Bluetooth devices:")
+        for idx, d in enumerate(paired, 1):
+            print(f"  [{idx}] {d.name}  ({d.mac}, {d.kind}, active={d.present})")
+        mics = list_windows_mics()
+        print("\nWindows Microphones:")
+        for m in mics:
+            print(f"  [{m.device_id}] {m.name} ({m.channels} ch)")
+        return 0
+
+    ensure_local_api_key_interactive(args.mode, mic_pref)
     providers = detect_available_providers()
 
     print("=" * 68)
-    print(" MemoMind Direct PC <-> Glasses Bluetooth Bridge (No Phone App)")
+    print(" MemoMind Direct PC <-> Glasses Live Translator & Agent")
+    print(
+        f" Pair: {args.speaker_lang} -> {args.your_lang} | "
+        f"Mode: {'LIVE SUBTITLES ONLY' if args.translate_only else 'TRANSLATE + RESEARCH'}"
+    )
     print(f" Knowledge Base: {len(kb.chunks)} chunks | AI Providers: {', '.join(providers)}")
+    print(" [Audio Tip] If playing a French video on THIS PC, set Windows Speaker Output")
+    print("             to your PC Speakers (not the glasses) so the mic hears it clearly!")
     print("=" * 68)
 
     paired = discover_windows_paired_bt()
-    if args.list_devices:
-        for idx, d in enumerate(paired, 1):
-            print(f"  [{idx}] {d.name}  ({d.mac}, {d.kind}, active={d.present})")
-        return 0
-
     target_mac = _format_mac(args.address) if args.address else None
     if not target_mac and paired:
         print("\nPaired Bluetooth devices found on Windows:")
@@ -1237,7 +1575,6 @@ async def main() -> int:
     transport.on_async_message = _on_glasses_async
     print(f"  [OK] Connected via {transport.name} (Heartbeat STATUS = 0)!")
 
-    # Query real firmware info & battery status
     print("[3/4] Reading glasses device information & status...")
     try:
         info_msg = await transport.request(lambda ev, fb: build_device_info(ev, fb))
@@ -1246,13 +1583,11 @@ async def main() -> int:
         status_obj = status_msg.first_json_or_string()
         print(f"  Device Info:   {info_obj}")
         print(f"  Device Status: {status_obj}")
-        if isinstance(status_obj, dict):
-            if status_obj.get("dnd"):
-                print("  [Tip] Do-Not-Disturb (dnd) is ON on the glasses; notifications may be suppressed.")
+        if isinstance(status_obj, dict) and status_obj.get("dnd"):
+            print("  [Tip] Do-Not-Disturb (dnd) is ON on the glasses; notifications may be suppressed.")
     except Exception as exc:
         print(f"  Status query note: {exc}")
 
-    # Open native HUD and display immediate visual greeting on physical lenses!
     print(f"[4/4] Opening native '{args.hud}' HUD on physical glasses...")
     hud = NativeHUDController(transport, preferred_mode=args.hud)
     active_hud_desc = await hud.start()
@@ -1260,19 +1595,38 @@ async def main() -> int:
 
     state = {
         "pinned": False,
-        "last_top": "[PC AGENT ONLINE] Direct Bluetooth link active",
-        "last_bottom": "準備完了 — Press 1, 2, 3 in PowerShell or speak into glasses mic!",
+        "translate_only": bool(args.translate_only),
+        "speaker_lang": args.speaker_lang,
+        "prev_context": "",
+        "prev_en_subtitle": "",
+        "next_audio_seq": 1,
+        "latest_applied_seq": 0,
+        "last_top": f"Ready — {args.speaker_lang} -> {args.your_lang} Live Subtitles",
+        "last_bottom": "En attente de la vidéo en français... (Play French video now!)",
     }
-    await hud.update_dual_zone(state["last_top"], state["last_bottom"], is_final=True)
-    print("  >>> Look into your glasses lenses — 'PC AGENT ONLINE' sent! <<<")
+    await hud.update_dual_zone(
+        state["last_top"],
+        state["last_bottom"],
+        is_final=True,
+        notif_header=f"{args.speaker_lang[:2].upper()} → {args.your_lang} Live" if args.translate_only else None,
+    )
+    print(f"  >>> Look into your glasses lenses — '{args.speaker_lang} -> {args.your_lang}' is LIVE! <<<")
 
     keepalive_task = asyncio.create_task(heartbeat_keepalive_loop(transport, interval=8.0))
-
-    # Start SPP 0x2024 Opus mic capture in background so interactive console opens immediately
     mic_task: asyncio.Task | None = None
-    if not args.no_mic and isinstance(transport, SPPGMTransport) and target_mac:
+
+    async def _restart_mic(new_pref: str, new_dev_id: int) -> None:
+        nonlocal mic_task
+        if mic_task and not mic_task.done():
+            mic_task.cancel()
+            try:
+                await mic_task
+            except (asyncio.CancelledError, Exception):
+                pass
         mic_task = asyncio.create_task(
-            start_and_run_spp_mic(
+            start_and_run_audio_capture(
+                new_pref,
+                new_dev_id,
                 target_mac,
                 args.rec_channel,
                 sdp_map,
@@ -1287,6 +1641,9 @@ async def main() -> int:
             )
         )
 
+    if mic_pref != "none":
+        await _restart_mic(mic_pref, args.mic_device)
+
     try:
         await interactive_console_loop(
             hud,
@@ -1295,6 +1652,7 @@ async def main() -> int:
             speaker_lang=args.speaker_lang,
             mode=args.mode,
             state=state,
+            restart_mic_cb=_restart_mic,
         )
     finally:
         keepalive_task.cancel()
